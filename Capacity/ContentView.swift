@@ -9,8 +9,22 @@ struct FolderUsage: Identifiable {
     let isDirectory: Bool
 }
 
+struct DiskScanResult {
+    let usages: [FolderUsage]
+    let inaccessiblePathCount: Int
+}
+
 @MainActor
 final class DiskUsageViewModel: ObservableObject {
+    private struct ScanSnapshot {
+        let folderUsage: [FolderUsage]
+        let usedCapacityBytes: Int64?
+        let totalCapacityBytes: Int64?
+        let volumeRoot: URL?
+        let isVolumeRoot: Bool
+        let inaccessiblePathCount: Int
+    }
+
     @Published var folderUsage: [FolderUsage] = []
     @Published var isScanning = false
     @Published var statusText = "Pick a folder to see where the space goes."
@@ -18,25 +32,29 @@ final class DiskUsageViewModel: ObservableObject {
     @Published var usedCapacityBytes: Int64?
     @Published var totalCapacityBytes: Int64?
     @Published var volumeRoot: URL?
+    @Published var isVolumeRoot = false
+    @Published var inaccessiblePathCount = 0
     @Published var canGoBack = false
     @Published var selectionTotalBytes: Int64 = 0
 
     private var scanTask: Task<Void, Never>?
     private let scanner = DiskScanner()
     private var history: [URL] = []
+    private var scanCache: [URL: ScanSnapshot] = [:]
 
-    func scan(root: URL, appendHistory: Bool = false, preserveHistory: Bool = false) {
+    func scan(
+        root: URL,
+        appendHistory: Bool = false,
+        preserveHistory: Bool = false,
+        forceRefresh: Bool = false
+    ) {
         scanTask?.cancel()
-        folderUsage = []
-        isScanning = true
-        statusText = "Scanning \(root.path)..."
-        usedCapacityBytes = nil
-        totalCapacityBytes = nil
-        volumeRoot = nil
-        selectionTotalBytes = 0
+        scanTask = nil
+
+        let root = root.standardizedFileURL
 
         let previousRoot = scannedRoot
-        if appendHistory, let previousRoot {
+        if appendHistory, let previousRoot, previousRoot != root {
             history.append(previousRoot)
         } else if !preserveHistory {
             history.removeAll()
@@ -45,22 +63,46 @@ final class DiskUsageViewModel: ObservableObject {
         scannedRoot = root
         canGoBack = !history.isEmpty
 
+        if !forceRefresh, let cachedSnapshot = scanCache[root] {
+            apply(cachedSnapshot, status: "Loaded from memory.")
+            return
+        }
+
+        folderUsage = []
+        isScanning = true
+        statusText = "Scanning \(root.path)..."
+        usedCapacityBytes = nil
+        totalCapacityBytes = nil
+        volumeRoot = nil
+        isVolumeRoot = false
+        inaccessiblePathCount = 0
+        selectionTotalBytes = 0
+
         scanTask = Task {
-            let results = await scanner.computeUsage(at: root)
+            let scanResult = await scanner.computeUsage(at: root)
             let volumeInfo = await scanner.volumeUsage(for: root)
             guard !Task.isCancelled else { return }
-            folderUsage = results
+
+            let snapshot = ScanSnapshot(
+                folderUsage: scanResult.usages
                 .filter { $0.bytes > 0 }
-                .sorted { $0.bytes > $1.bytes }
-            selectionTotalBytes = folderUsage.reduce(into: Int64(0)) { $0 += $1.bytes }
-            if let info = volumeInfo {
-                usedCapacityBytes = info.used
-                totalCapacityBytes = info.total
-                volumeRoot = info.volume
+                .sorted { $0.bytes > $1.bytes },
+                usedCapacityBytes: volumeInfo?.used,
+                totalCapacityBytes: volumeInfo?.total,
+                volumeRoot: volumeInfo?.volume,
+                isVolumeRoot: volumeInfo?.isVolumeRoot ?? false,
+                inaccessiblePathCount: scanResult.inaccessiblePathCount
+            )
+            scanCache[root] = snapshot
+            let status: String
+            if snapshot.folderUsage.isEmpty {
+                status = "Nothing to show here."
+            } else if snapshot.inaccessiblePathCount > 0 {
+                status = "Scan complete; some protected items were skipped."
+            } else {
+                status = "Scan complete."
             }
-            isScanning = false
-            statusText = folderUsage.isEmpty ? "Nothing to show here." : "Scan complete."
-            canGoBack = !history.isEmpty
+            apply(snapshot, status: status)
         }
     }
 
@@ -74,6 +116,19 @@ final class DiskUsageViewModel: ObservableObject {
     func goBack() {
         guard let previous = history.popLast() else { return }
         scan(root: previous, appendHistory: false, preserveHistory: true)
+    }
+
+    private func apply(_ snapshot: ScanSnapshot, status: String) {
+        folderUsage = snapshot.folderUsage
+        usedCapacityBytes = snapshot.usedCapacityBytes
+        totalCapacityBytes = snapshot.totalCapacityBytes
+        volumeRoot = snapshot.volumeRoot
+        isVolumeRoot = snapshot.isVolumeRoot
+        inaccessiblePathCount = snapshot.inaccessiblePathCount
+        selectionTotalBytes = snapshot.folderUsage.reduce(into: Int64(0)) { $0 += $1.bytes }
+        isScanning = false
+        statusText = status
+        canGoBack = !history.isEmpty
     }
 }
 
@@ -157,7 +212,7 @@ struct ContentView: View {
                 
                 Button {
                     if let root = viewModel.scannedRoot {
-                        viewModel.scan(root: root, preserveHistory: true)
+                        viewModel.scan(root: root, preserveHistory: true, forceRefresh: true)
                     }
                 } label: {
                     label(action: "Refresh", icon: "arrow.clockwise")
@@ -290,12 +345,13 @@ struct ContentView: View {
         Group {
             if let used = viewModel.usedCapacityBytes, let total = viewModel.totalCapacityBytes {
                 let percent = Double(used) / Double(max(total, 1))
-                let accounted = viewModel.folderUsage.reduce(into: Int64(0)) { $0 += $1.bytes }
-                let unaccounted = max(used - accounted, 0)
+                let listedBytes = viewModel.selectionTotalBytes
+                let filesystemDifference = max(used - listedBytes, 0)
+                let filesystemFree = max(total - used, 0)
                 VStack(alignment: .leading, spacing: 4) {
                     
                     HStack {
-                        Text("Total of listed items:")
+                        Text("Total allocated in listed items:")
                             .font(.subheadline)
                         Spacer()
                         Text(bytesString(viewModel.selectionTotalBytes))
@@ -305,28 +361,38 @@ struct ContentView: View {
                     Divider()
                     
                     let displayPath = viewModel.volumeRoot?.path ?? viewModel.scannedRoot?.path ?? "/"
-                    Text("Disk usage for \(displayPath)")
+                    Text(viewModel.isVolumeRoot ? "Disk usage for \(displayPath)" : "Containing volume: \(displayPath)")
                         .font(.caption)
                         .foregroundColor(.secondary)
                     HStack {
-                        Text("\(bytesString(used)) used / \(bytesString(total)) total")
+                        Text("\(bytesString(used)) filesystem use / \(bytesString(total)) total")
                         Spacer()
                         Text("\(percentString(percent)) used")
                             .monospacedDigit()
                     }
+                    Text("\(bytesString(filesystemFree)) free to the filesystem")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
                     ProgressView(value: percent)
                         .progressViewStyle(.linear)
-                    if unaccounted > 0 {
+                    if viewModel.isVolumeRoot, filesystemDifference > 0 {
                         Button {
                             showUnaccountedHelp = true
                         } label: {
-                            Text("Unaccounted (system/purgeable/snapshots): \(bytesString(unaccounted))")
+                            Text("Difference from listed items: \(bytesString(filesystemDifference))")
                                 .font(.footnote)
                                 .foregroundColor(.secondary)
                                 .underline()
                         }
                         .buttonStyle(.plain)
                         .padding(.top, 4)
+                    }
+                    if viewModel.inaccessiblePathCount > 0 {
+                        Text("Some protected or unavailable folders could not be read (\(viewModel.inaccessiblePathCount)); listed sizes are a lower bound.")
+                            .font(.footnote)
+                            .foregroundColor(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .padding(.top, 2)
                     }
                 }
                 .padding(.top, 8)
@@ -393,11 +459,16 @@ private struct CopyableCommand: View {
 private struct UnaccountedHelpView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("What is unaccounted space?")
+            Text("Why can this differ from listed items?")
                 .font(.title3.weight(.semibold))
             Text("""
-            The gap often comes from Time Machine local snapshots, purgeable APFS space, separate volumes, or system caches that Finder counts as used.
+            The listed total is the sum of each file's allocated bytes. The filesystem number is the volume's allocation counter, so these values are not expected to add exactly. The difference can include protected data, APFS metadata and reserved space, reclaimable system data, or local snapshots. Mounted volumes are excluded from a volume scan so they are not counted twice.
             """)
+                .foregroundColor(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            Text("Capacity uses decimal GB. Terminal tools such as du -h may show binary GiB; 364 GiB is about 391 GB.")
+                .font(.footnote)
                 .foregroundColor(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
 
@@ -441,42 +512,63 @@ actor DiskScanner {
         .isSymbolicLinkKey,
         .isPackageKey,
         .fileAllocatedSizeKey,
-        .totalFileAllocatedSizeKey
+        .totalFileAllocatedSizeKey,
+        .isReadableKey,
+        .isHiddenKey,
+        .volumeUUIDStringKey
     ]
 
-    func computeUsage(at root: URL) async -> [FolderUsage] {
+    func computeUsage(at root: URL) async -> DiskScanResult {
         let fm = FileManager.default
+        let rootVolumeUUID = try? root.resourceValues(forKeys: [.volumeUUIDStringKey]).volumeUUIDString
         guard let children = try? fm.contentsOfDirectory(
             at: root,
             includingPropertiesForKeys: Array(resourceKeys),
             options: []
         ) else {
             debugLog("Failed to list children of \(root.path)")
-            return []
+            return DiskScanResult(usages: [], inaccessiblePathCount: 1)
         }
 
         var usages: [FolderUsage] = []
+        var inaccessiblePathCount = 0
         for child in children {
             if Task.isCancelled { break }
+            if isSyntheticRootEntry(child, root: root) {
+                debugLog("Skipping synthetic root entry: \(child.path)")
+                continue
+            }
             guard let values = try? child.resourceValues(forKeys: resourceKeys) else {
                 debugLog("Could not read resource values for \(child.path)")
+                inaccessiblePathCount += 1
                 continue
             }
             if values.isSymbolicLink == true {
                 continue
             }
-            let size = folderSize(at: child, fileManager: fm)
-            if size == 0 {
+            if values.isDirectory == true, values.isReadable == false {
+                debugLog("Could not read directory \(child.path)")
+                inaccessiblePathCount += 1
+                continue
+            }
+            let sizeResult = folderSize(
+                at: child,
+                rootVolumeUUID: rootVolumeUUID,
+                scanRoot: root,
+                fileManager: fm
+            )
+            inaccessiblePathCount += sizeResult.inaccessiblePathCount
+            if sizeResult.bytes == 0 {
                 debugLog("Zero-sized or inaccessible: \(child.path)")
             }
-            guard size > 0 else { continue }
+            guard sizeResult.bytes > 0 else { continue }
             let isDir = values.isDirectory == true
-            usages.append(FolderUsage(url: child, bytes: size, isDirectory: isDir))
+            usages.append(FolderUsage(url: child, bytes: sizeResult.bytes, isDirectory: isDir))
         }
-        return usages
+        return DiskScanResult(usages: usages, inaccessiblePathCount: inaccessiblePathCount)
     }
-    
-    func volumeUsage(for root: URL) async -> (used: Int64, total: Int64, volume: URL)? {
+
+    func volumeUsage(for root: URL) async -> (used: Int64, total: Int64, volume: URL, isVolumeRoot: Bool)? {
         let path = root.path
         guard
             let attrs = try? FileManager.default.attributesOfFileSystem(forPath: path),
@@ -488,36 +580,103 @@ actor DiskScanner {
         }
         let volURL = (try? root.resourceValues(forKeys: [.volumeURLKey]).volume) ?? root
         let used = max(total - free, 0)
-        return (used, total, volURL)
+        let isVolumeRoot = root.standardizedFileURL == volURL.standardizedFileURL
+        return (used, total, volURL, isVolumeRoot)
     }
 
-    private func folderSize(at url: URL, fileManager: FileManager) -> Int64 {
+    private struct FolderSizeResult {
+        let bytes: Int64
+        let inaccessiblePathCount: Int
+    }
+
+    private func folderSize(
+        at url: URL,
+        rootVolumeUUID: String?,
+        scanRoot: URL,
+        fileManager: FileManager
+    ) -> FolderSizeResult {
         guard let values = try? url.resourceValues(forKeys: resourceKeys) else {
             debugLog("Could not read resource values for \(url.path)")
-            return 0
+            return FolderSizeResult(bytes: 0, inaccessiblePathCount: 1)
         }
-        if values.isSymbolicLink == true { return 0 }
+        if values.isSymbolicLink == true { return FolderSizeResult(bytes: 0, inaccessiblePathCount: 0) }
+        if values.isDirectory == true, values.isReadable == false {
+            debugLog("Could not read directory \(url.path)")
+            return FolderSizeResult(bytes: 0, inaccessiblePathCount: 1)
+        }
         if values.isRegularFile == true {
-            return Int64(values.totalFileAllocatedSize ?? values.fileAllocatedSize ?? 0)
+            return FolderSizeResult(
+                bytes: Int64(values.totalFileAllocatedSize ?? values.fileAllocatedSize ?? 0),
+                inaccessiblePathCount: 0
+            )
+        }
+        guard values.isDirectory == true else {
+            return FolderSizeResult(bytes: 0, inaccessiblePathCount: 0)
         }
 
+        return scanDirectory(
+            at: url,
+            rootVolumeUUID: rootVolumeUUID,
+            scanRoot: scanRoot,
+            fileManager: fileManager
+        )
+    }
+
+    private func scanDirectory(
+        at url: URL,
+        rootVolumeUUID: String?,
+        scanRoot: URL,
+        fileManager: FileManager
+    ) -> FolderSizeResult {
         var size: Int64 = 0
+        var inaccessiblePathCount = 0
         guard let enumerator = fileManager.enumerator(
             at: url,
             includingPropertiesForKeys: Array(resourceKeys),
             options: []
         ) else {
             debugLog("Could not enumerate \(url.path)")
-            return 0
+            return FolderSizeResult(bytes: 0, inaccessiblePathCount: 1)
         }
 
         for case let fileURL as URL in enumerator {
-            if Task.isCancelled { return 0 }
+            if Task.isCancelled {
+                return FolderSizeResult(bytes: size, inaccessiblePathCount: inaccessiblePathCount)
+            }
+            if isNestedDataVolumeAlias(fileURL, scanRoot: scanRoot) {
+                enumerator.skipDescendants()
+                continue
+            }
             guard let v = try? fileURL.resourceValues(forKeys: resourceKeys) else {
                 debugLog("Resource value failure for \(fileURL.path)")
+                inaccessiblePathCount += 1
                 continue
             }
             if v.isSymbolicLink == true {
+                // The URL enumerator does not descend through symbolic links.
+                // Calling skipDescendants here can also skip sibling container
+                // data on macOS, so ignore the link without altering traversal.
+                continue
+            }
+            if v.isDirectory == true, v.isReadable == false {
+                debugLog("Could not read directory \(fileURL.path)")
+                inaccessiblePathCount += 1
+                enumerator.skipDescendants()
+                continue
+            }
+            if !isOnSameVolume(v.volumeUUIDString, as: rootVolumeUUID) {
+                enumerator.skipDescendants()
+                continue
+            }
+            if v.isDirectory == true, v.isHidden == true, !fileURL.lastPathComponent.hasPrefix(".") {
+                let hiddenResult = scanDirectory(
+                    at: fileURL,
+                    rootVolumeUUID: rootVolumeUUID,
+                    scanRoot: scanRoot,
+                    fileManager: fileManager
+                )
+                size += hiddenResult.bytes
+                inaccessiblePathCount += hiddenResult.inaccessiblePathCount
                 enumerator.skipDescendants()
                 continue
             }
@@ -525,7 +684,34 @@ actor DiskScanner {
                 size += Int64(v.totalFileAllocatedSize ?? v.fileAllocatedSize ?? 0)
             }
         }
-        return size
+        return FolderSizeResult(bytes: size, inaccessiblePathCount: inaccessiblePathCount)
+    }
+
+    private func isSyntheticRootEntry(_ url: URL, root: URL) -> Bool {
+        guard root.standardizedFileURL.path == "/" else { return false }
+        // Foundation can return `/.nofollow/` with a trailing slash even though
+        // it is presented as a root child. Split the path while omitting empty
+        // components so the synthetic entry is recognized in either form.
+        let components = url.standardizedFileURL.path.split(
+            separator: "/",
+            omittingEmptySubsequences: true
+        )
+        return components.count == 1 && [".nofollow", ".resolve", ".vol"].contains(String(components[0]))
+    }
+
+    private func isOnSameVolume(_ volumeUUID: String?, as rootVolumeUUID: String?) -> Bool {
+        // The system and data mounts have different paths (/ and
+        // /System/Volumes/Data) but share the same APFS volume UUID.
+        guard let volumeUUID, let rootVolumeUUID else { return true }
+        return volumeUUID == rootVolumeUUID
+    }
+
+    private func isNestedDataVolumeAlias(_ url: URL, scanRoot: URL) -> Bool {
+        let dataVolumePath = "/System/Volumes/Data"
+        let candidatePath = url.standardizedFileURL.path
+        let scanRootPath = scanRoot.standardizedFileURL.path
+        guard candidatePath == dataVolumePath else { return false }
+        return scanRootPath != dataVolumePath && !scanRootPath.hasPrefix(dataVolumePath + "/")
     }
     
     nonisolated private func debugLog(_ message: String) {
