@@ -18,7 +18,6 @@ struct CapacityApp: App {
                     AboutView()
                 }
         }
-        .windowStyle(.hiddenTitleBar)
         .commands {
             CommandGroup(replacing: .appInfo) {
                 Button {

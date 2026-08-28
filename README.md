@@ -21,6 +21,7 @@
 ## Features 
 - Scan entire disk, home, or a chosen folder.
 - Drill into folders by clicking rows; “Back” to return.
+- Native navigation bar shows the current path and opens the current folder in Finder.
 - Refresh current folder to see changes.
 - Shows per-item totals plus overall disk used/total with unaccounted system/snapshot space.
 - Hidden folders/packages included (e.g., Photos Library).
@@ -31,8 +32,8 @@
 - For full accuracy on protected paths, grant Full Disk Access in System Settings > Privacy & Security > Full Disk Access, then relaunch.
 
 ### 2. Choose Where to Scan
-- Toolbar buttons: Scan Entire Disk, Scan Home Folder, or Choose Folder….
-- You can refresh the current folder or click Back to return to the previous level.
+- Use the navigation bar’s Scan menu for Scan Entire Disk, Scan Home Folder, or Choose Folder….
+- Use Open in Finder to reveal the current directory, Refresh to rescan it, or Back to return to the previous level.
 
 ### 3. Explore Results
 - Click any folder row to drill down; sizes are sorted largest first.

@@ -138,129 +138,145 @@ struct ContentView: View {
     @State private var showUnaccountedHelp = false
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            header
-            status
-            list
-            totals
-        }
-        .padding(16)
-        .frame(minWidth: 700, minHeight: 520)
-        .sheet(isPresented: $showFullDiskAccessPrompt) {
+        NavigationStack {
             VStack(alignment: .leading, spacing: 16) {
-                Text("Allow Full Disk Access")
-                    .font(.title2.weight(.semibold))
-                Text("""
-                For the best results please grant Full Disk Access to this app in System Settings > Privacy & Security > Full Disk Access, then relaunch.
-                """)
-                .fixedSize(horizontal: false, vertical: true)
-                HStack {
-                    Button("Open Settings") {
-                        openFullDiskAccessSettings()
-                        showFullDiskAccessPrompt = false
-                    }
-                    Button("Got it") {
-                        showFullDiskAccessPrompt = false
-                    }
-                }
-                .padding(.top, 8)
+                list
+                totals
             }
-            .padding(24)
-            .frame(width: 420)
-        }
-        .sheet(isPresented: $showUnaccountedHelp) {
-            UnaccountedHelpView()
+            .padding(16)
+            .frame(minWidth: 700, minHeight: 520)
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                statusBar
+            }
+            .sheet(isPresented: $showFullDiskAccessPrompt) {
+                VStack(alignment: .leading, spacing: 16) {
+                    Text("Allow Full Disk Access")
+                        .font(.title2.weight(.semibold))
+                    Text("""
+                    For the best results please grant Full Disk Access to this app in System Settings > Privacy & Security > Full Disk Access, then relaunch.
+                    """)
+                    .fixedSize(horizontal: false, vertical: true)
+                    HStack {
+                        Button("Open Settings") {
+                            openFullDiskAccessSettings()
+                            showFullDiskAccessPrompt = false
+                        }
+                        Button("Got it") {
+                            showFullDiskAccessPrompt = false
+                        }
+                    }
+                    .padding(.top, 8)
+                }
+                .padding(24)
                 .frame(width: 420)
-        }
-        .toolbar {
-            ToolbarItemGroup(placement: .navigation) {
-                Button {
-                    viewModel.scan(root: URL(fileURLWithPath: "/"))
-                } label: {
-                    label(action: "Scan Entire Disk", icon: "internaldrive")
-                }
-                .disabled(viewModel.isScanning)
-
-                Button {
-                    viewModel.scan(root: FileManager.default.homeDirectoryForCurrentUser)
-                } label: {
-                    label(action: "Scan Home Folder", icon: "house")
-                }
-                .disabled(viewModel.isScanning)
-
-                Button {
-                    pickFolder()
-                } label: {
-                    label(action: "Choose Folder…", icon: "folder")
-                }
-                .disabled(viewModel.isScanning)
-
             }
-
-            ToolbarItem(placement: .status){
-                Spacer()
+            .sheet(isPresented: $showUnaccountedHelp) {
+                UnaccountedHelpView()
+                    .frame(width: 420)
             }
-            
-            ToolbarItemGroup(placement: .primaryAction) {
-
-                Button {
-                    viewModel.goBack()
-                } label: {
-                    label(action: "Back", icon: "arrow.backward")
-                }
-                .disabled(viewModel.canGoBack == false)
-                
-                Button {
-                    if let root = viewModel.scannedRoot {
-                        viewModel.scan(root: root, preserveHistory: true, forceRefresh: true)
+            .navigationTitle(currentNavigationTitle)
+            .navigationSubtitle(currentNavigationSubtitle)
+            .toolbar {
+                ToolbarItem(placement: .navigation) {
+                    Button {
+                        viewModel.goBack()
+                    } label: {
+                        Image(systemName: "chevron.backward")
                     }
-                } label: {
-                    label(action: "Refresh", icon: "arrow.clockwise")
+                    .help("Back")
+                    .disabled(viewModel.canGoBack == false)
                 }
-                .disabled(viewModel.scannedRoot == nil || viewModel.isScanning)
-                
-                Button {
-                    viewModel.cancelScan()
-                } label: {
-                    label(action: "Stop", icon: "stop.fill")
+
+                ToolbarItem(placement: .primaryAction) {
+                    Menu {
+                        Button {
+                            viewModel.scan(root: URL(fileURLWithPath: "/"))
+                        } label: {
+                            Label("Scan Entire Disk", systemImage: "internaldrive")
+                        }
+
+                        Button {
+                            viewModel.scan(root: FileManager.default.homeDirectoryForCurrentUser)
+                        } label: {
+                            Label("Scan Home Folder", systemImage: "house")
+                        }
+
+                        Divider()
+
+                        Button {
+                            pickFolder()
+                        } label: {
+                            Label("Choose Folder…", systemImage: "folder")
+                        }
+                    } label: {
+                        Label("Scan", systemImage: "magnifyingglass")
+                    }
+                    .disabled(viewModel.isScanning)
                 }
-                //.tint(.red)
-                //.controlSize(.large)
-                .disabled(viewModel.isScanning == false)
-                
+
+                ToolbarItemGroup(placement: .primaryAction) {
+                    Button {
+                        openCurrentFolderInFinder()
+                    } label: {
+                        Label("Open in Finder", systemImage: "folder")
+                    }
+                    .disabled(viewModel.scannedRoot == nil)
+
+                    Button {
+                        refreshCurrentFolder()
+                    } label: {
+                        Image(systemName: "arrow.clockwise")
+                    }
+                    .help("Refresh current folder")
+                    .disabled(viewModel.scannedRoot == nil || viewModel.isScanning)
+
+                    if viewModel.isScanning {
+                        Button {
+                            viewModel.cancelScan()
+                        } label: {
+                            Image(systemName: "stop.fill")
+                        }
+                        .help("Stop scan")
+                    }
+                }
             }
         }
     }
 
-    private var header: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Text("Disk Usage Report")
-                .font(.largeTitle.weight(.semibold))
-            Text("Quickly see which folders eat the most space.")
-                .foregroundColor(.secondary)
+    private var currentNavigationTitle: String {
+        guard let root = viewModel.scannedRoot else {
+            return "Capacity"
         }
+
+        let name = root.lastPathComponent
+        return name.isEmpty ? root.path : name
     }
 
-    private func label(action: String, icon: String) -> some View {
-        Label(action, systemImage: icon)
-            .padding(.horizontal, 12)
-            .padding(.vertical, 8)
+    private var currentNavigationSubtitle: String {
+        viewModel.scannedRoot?.path ?? "Choose a folder to begin"
     }
 
-    private var status: some View {
-        VStack(alignment: .leading, spacing: 8) {
+    private var statusBar: some View {
+        HStack(spacing: 8) {
             if viewModel.isScanning {
-                EmptyView()
-            } else {
-                Text(viewModel.statusText)
-                    .foregroundColor(.secondary)
+                ProgressView()
+                    .controlSize(.small)
             }
 
-            if let root = viewModel.scannedRoot {
-                Text("Selected Folder: \(root.path)")
-                    .font(.caption)
-                    .foregroundColor(.secondary)
-            }
+            Text(viewModel.statusText)
+                .lineLimit(1)
+                .truncationMode(.tail)
+
+            Spacer()
+        }
+        .font(.caption)
+        .foregroundColor(.secondary)
+        .padding(.horizontal, 16)
+        .padding(.vertical, 7)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color(nsColor: .controlBackgroundColor))
+        .overlay(alignment: .top) {
+            Divider()
         }
     }
 
@@ -290,32 +306,37 @@ struct ContentView: View {
                     )
                     .frame(maxWidth: .infinity, minHeight: 260)
             } else {
-                List(viewModel.folderUsage) { usage in
-                    HStack {
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text(usage.url.lastPathComponent.isEmpty ? usage.url.path : usage.url.lastPathComponent)
-                                .font(.headline)
-                            Text(usage.url.path)
-                                .font(.caption)
-                                .foregroundColor(.secondary)
+                List {
+                    ForEach(Array(viewModel.folderUsage.enumerated()), id: \.element.id) { index, usage in
+                        HStack {
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(usage.url.lastPathComponent.isEmpty ? usage.url.path : usage.url.lastPathComponent)
+                                    .font(.headline)
+                                Text(usage.url.path)
+                                    .font(.caption)
+                                    .foregroundColor(.secondary)
+                            }
+                            Spacer()
+                            Text(bytesString(usage.bytes))
+                                .font(.headline.monospacedDigit())
+                                .frame(minWidth: 110, alignment: .trailing)
+                            if usage.isDirectory {
+                                Image(systemName: "chevron.right")
+                                    .foregroundColor(.secondary)
+                            } else {
+                                Image(systemName: "chevron.right")
+                                    .opacity(0)
+                            }
                         }
-                        Spacer()
-                        Text(bytesString(usage.bytes))
-                            .font(.headline.monospacedDigit())
-                            .frame(minWidth: 110, alignment: .trailing)
-                        if usage.isDirectory {
-                            Image(systemName: "chevron.right")
-                                .foregroundColor(.secondary)
-                        } else {
-                            Image(systemName: "chevron.right")
-                                .opacity(0)
+                        .padding(.vertical, 4)
+                        .contentShape(Rectangle())
+                        .listRowBackground(
+                            index.isMultiple(of: 2) ? Color.clear : Color.primary.opacity(0.035)
+                        )
+                        .onTapGesture {
+                            guard usage.isDirectory else { return }
+                            viewModel.scan(root: usage.url, appendHistory: true)
                         }
-                    }
-                    .padding(.vertical, 4)
-                    .contentShape(Rectangle())
-                    .onTapGesture {
-                        guard usage.isDirectory else { return }
-                        viewModel.scan(root: usage.url, appendHistory: true)
                     }
                 }
                 .listStyle(.inset)
@@ -332,6 +353,16 @@ struct ContentView: View {
         if panel.runModal() == .OK, let url = panel.urls.first {
             viewModel.scan(root: url)
         }
+    }
+
+    private func openCurrentFolderInFinder() {
+        guard let root = viewModel.scannedRoot else { return }
+        NSWorkspace.shared.open(root)
+    }
+
+    private func refreshCurrentFolder() {
+        guard let root = viewModel.scannedRoot else { return }
+        viewModel.scan(root: root, preserveHistory: true, forceRefresh: true)
     }
     
     private func openFullDiskAccessSettings() {
