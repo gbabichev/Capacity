@@ -190,6 +190,8 @@ struct ContentView: View {
     @StateObject private var viewModel = DiskUsageViewModel()
     @AppStorage("showFullDiskAccessPrompt") private var showFullDiskAccessPrompt = true
     @State private var showUnaccountedHelp = false
+    @State private var copyToastMessage: String?
+    @State private var copyToastToken = UUID()
 
     var body: some View {
         NavigationStack {
@@ -272,14 +274,22 @@ struct ContentView: View {
                     .disabled(viewModel.isScanning)
                 }
 
-                ToolbarItemGroup(placement: .primaryAction) {
-                    Button {
-                        openCurrentFolderInFinder()
+                ToolbarItem(placement: .primaryAction) {
+                    Menu {
+                        Button {
+                            copyCurrentFolderPath()
+                        } label: {
+                            Label("Copy Path to Clipboard", systemImage: "doc.on.doc")
+                        }
                     } label: {
                         Label("Open in Finder", systemImage: "folder")
+                    } primaryAction: {
+                        openCurrentFolderInFinder()
                     }
                     .disabled(viewModel.scannedRoot == nil)
+                }
 
+                ToolbarItemGroup(placement: .primaryAction) {
                     Button {
                         refreshCurrentFolder()
                     } label: {
@@ -299,6 +309,24 @@ struct ContentView: View {
                 }
             }
         }
+        .overlay(alignment: .bottomTrailing) {
+            if let copyToastMessage {
+                Text(copyToastMessage)
+                    .font(.caption)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                    .background(.regularMaterial, in: Capsule())
+                    .overlay(
+                        Capsule()
+                            .stroke(Color.secondary.opacity(0.15))
+                    )
+                    .shadow(color: .black.opacity(0.12), radius: 8, y: 3)
+                    .padding(.trailing, 16)
+                    .padding(.bottom, 44)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+        }
+        .animation(.easeInOut(duration: 0.2), value: copyToastMessage != nil)
     }
 
     private var currentNavigationTitle: String {
@@ -452,6 +480,29 @@ struct ContentView: View {
         // Open through Finder directly so directories with document-like suffixes
         // (for example, .UTM or .app) are not handed to a document association.
         NSWorkspace.shared.activateFileViewerSelecting([root])
+    }
+
+    private func copyCurrentFolderPath() {
+        guard let root = viewModel.scannedRoot else { return }
+
+        NSPasteboard.general.clearContents()
+        let didCopy = NSPasteboard.general.setString(root.path, forType: .string)
+        showCopyToast(didCopy ? "Path copied to clipboard" : "Unable to copy path")
+    }
+
+    private func showCopyToast(_ message: String) {
+        let token = UUID()
+        copyToastToken = token
+        withAnimation {
+            copyToastMessage = message
+        }
+
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.6) {
+            guard copyToastToken == token else { return }
+            withAnimation {
+                copyToastMessage = nil
+            }
+        }
     }
 
     private func refreshCurrentFolder() {
