@@ -1,9 +1,9 @@
 <div align="center">
 
 <picture>
-  <source srcset="Documentation/icon-dark.png" media="(prefers-color-scheme: dark)">
-  <source srcset="Documentation/icon-light.png" media="(prefers-color-scheme: light)">
-  <img src="Documentation/icon-light.png" alt="App Icon" width="100">
+  <source srcset="docs/icon-dark.png" media="(prefers-color-scheme: dark)">
+  <source srcset="docs/icon-light.png" media="(prefers-color-scheme: light)">
+  <img src="docs/icon-light.png" alt="App Icon" width="100">
 </picture>
 <br/><br/>
 
@@ -14,12 +14,12 @@
 </div>
 
 <p align="center">
-    <a href="Documentation/App1.png"><img src="Documentation/App1.png" width="30%"></a>
-    <a href="Documentation/App2.png"><img src="Documentation/App2.png" width="30%"></a>
+    <a href="docs/App1.png"><img src="docs/App1.png" width="30%"></a>
+    <a href="docs/App2.png"><img src="docs/App2.png" width="30%"></a>
 </p>
 
-## Features 
-- Scan entire disk, home, or a chosen folder.
+## Features
+- Scan entire disk, volume, Home, or specific folder.
 - Drill into folders by clicking rows; “Back” to return.
 - Native navigation bar shows the current path and opens the current folder in Finder.
 - Refresh current folder to see changes.
@@ -42,9 +42,9 @@
 
 ## 🖥️ Install & Minimum Requirements
 
-- macOS 14.0 or later  
+- macOS 14.0 or later
 - Apple Silicon & Intel (not tested on Intel)
-- ~10 MB free disk space  
+- ~10 MB free disk space
 
 ### ⚙️ Installation
 
@@ -60,9 +60,15 @@ git clone https://github.com/gbabichev/Capacity.git
 
 ## 📝 Changelog
 
+### 1.1.0
+- Improved UI. Easier to use.
+- Improved disk space reporting.
+- Added caching so if you navigate around you don't have to constantly re-scan.
+- Added 'Open in Finder' and 'Copy path to clipboard'.
+
 ### 1.0.0
 - Initial release: scan any folder/disk, drill down, back navigation, refresh, totals with unaccounted system space helper.
 
 ## 📄 License
 
-MIT — free for personal and commercial use. 
+MIT — free for personal and commercial use.
