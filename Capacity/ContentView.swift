@@ -2,7 +2,7 @@ import SwiftUI
 import AppKit
 import Combine
 
-struct FolderUsage: Identifiable {
+struct FolderUsage: Identifiable, Sendable {
     let id = UUID()
     let url: URL
     let bytes: Int64
@@ -17,9 +17,29 @@ private struct ScanVolume: Identifiable {
     var id: URL { url }
 }
 
-struct DiskScanResult {
+struct DiskScanResult: Sendable {
     let usages: [FolderUsage]
     let inaccessiblePathCount: Int
+}
+
+private struct TopLevelScanResult: Sendable {
+    let usage: FolderUsage?
+    let inaccessiblePathCount: Int
+}
+
+private actor ScanWorkQueue {
+    private let urls: [URL]
+    private var nextIndex = 0
+
+    init(urls: [URL]) {
+        self.urls = urls
+    }
+
+    func next() -> URL? {
+        guard nextIndex < urls.count else { return nil }
+        defer { nextIndex += 1 }
+        return urls[nextIndex]
+    }
 }
 
 @MainActor
@@ -562,8 +582,24 @@ private struct CopyableCommand: View {
 }
 
 private struct UnaccountedHelpView: View {
+    @Environment(\.dismiss) private var dismiss
+
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Spacer()
+                Button {
+                    dismiss()
+                } label: {
+                    Image(systemName: "xmark")
+                }
+                .buttonStyle(.borderless)
+                .controlSize(.small)
+                .keyboardShortcut(.cancelAction)
+                .accessibilityLabel("Close")
+                .help("Close")
+            }
+
             Text("Why can this differ from listed items?")
                 .font(.title3.weight(.semibold))
             Text("""
@@ -631,44 +667,86 @@ actor DiskScanner {
             includingPropertiesForKeys: Array(resourceKeys),
             options: []
         ) else {
-            debugLog("Failed to list children of \(root.path)")
+            Self.debugLog("Failed to list children of \(root.path)")
             return DiskScanResult(usages: [], inaccessiblePathCount: 1)
+        }
+
+        let resourceKeys = self.resourceKeys
+        let workerCount = min(4, max(children.count, 1))
+        let workQueue = ScanWorkQueue(urls: children)
+        let workerResults = await withTaskGroup(of: [TopLevelScanResult].self) { group in
+            for _ in 0..<workerCount {
+                group.addTask {
+                    let fileManager = FileManager()
+                    var results: [TopLevelScanResult] = []
+
+                    while !Task.isCancelled {
+                        guard let child = await workQueue.next() else { break }
+                        if Self.isSyntheticRootEntry(child, root: root) {
+                            Self.debugLog("Skipping synthetic root entry: \(child.path)")
+                            continue
+                        }
+                        guard let values = try? child.resourceValues(forKeys: resourceKeys) else {
+                            Self.debugLog("Could not read resource values for \(child.path)")
+                            results.append(TopLevelScanResult(usage: nil, inaccessiblePathCount: 1))
+                            continue
+                        }
+                        if values.isSymbolicLink == true {
+                            continue
+                        }
+                        if values.isDirectory == true, values.isReadable == false {
+                            Self.debugLog("Could not read directory \(child.path)")
+                            results.append(TopLevelScanResult(usage: nil, inaccessiblePathCount: 1))
+                            continue
+                        }
+
+                        let sizeResult = Self.folderSize(
+                            at: child,
+                            rootVolumeUUID: rootVolumeUUID,
+                            scanRoot: root,
+                            fileManager: fileManager,
+                            resourceKeys: resourceKeys
+                        )
+                        if sizeResult.bytes == 0 {
+                            Self.debugLog("Zero-sized or inaccessible: \(child.path)")
+                        }
+
+                        let usage: FolderUsage?
+                        if sizeResult.bytes > 0 {
+                            usage = FolderUsage(
+                                url: child,
+                                bytes: sizeResult.bytes,
+                                isDirectory: values.isDirectory == true
+                            )
+                        } else {
+                            usage = nil
+                        }
+                        results.append(
+                            TopLevelScanResult(
+                                usage: usage,
+                                inaccessiblePathCount: sizeResult.inaccessiblePathCount
+                            )
+                        )
+                    }
+
+                    return results
+                }
+            }
+
+            var results: [TopLevelScanResult] = []
+            for await workerResult in group {
+                results.append(contentsOf: workerResult)
+            }
+            return results
         }
 
         var usages: [FolderUsage] = []
         var inaccessiblePathCount = 0
-        for child in children {
-            if Task.isCancelled { break }
-            if isSyntheticRootEntry(child, root: root) {
-                debugLog("Skipping synthetic root entry: \(child.path)")
-                continue
+        for result in workerResults {
+            inaccessiblePathCount += result.inaccessiblePathCount
+            if let usage = result.usage {
+                usages.append(usage)
             }
-            guard let values = try? child.resourceValues(forKeys: resourceKeys) else {
-                debugLog("Could not read resource values for \(child.path)")
-                inaccessiblePathCount += 1
-                continue
-            }
-            if values.isSymbolicLink == true {
-                continue
-            }
-            if values.isDirectory == true, values.isReadable == false {
-                debugLog("Could not read directory \(child.path)")
-                inaccessiblePathCount += 1
-                continue
-            }
-            let sizeResult = folderSize(
-                at: child,
-                rootVolumeUUID: rootVolumeUUID,
-                scanRoot: root,
-                fileManager: fm
-            )
-            inaccessiblePathCount += sizeResult.inaccessiblePathCount
-            if sizeResult.bytes == 0 {
-                debugLog("Zero-sized or inaccessible: \(child.path)")
-            }
-            guard sizeResult.bytes > 0 else { continue }
-            let isDir = values.isDirectory == true
-            usages.append(FolderUsage(url: child, bytes: sizeResult.bytes, isDirectory: isDir))
         }
         return DiskScanResult(usages: usages, inaccessiblePathCount: inaccessiblePathCount)
     }
@@ -680,7 +758,7 @@ actor DiskScanner {
             let total = (attrs[.systemSize] as? NSNumber)?.int64Value,
             let free = (attrs[.systemFreeSize] as? NSNumber)?.int64Value
         else {
-            debugLog("Failed to read filesystem attributes for \(path)")
+            Self.debugLog("Failed to read filesystem attributes for \(path)")
             return nil
         }
         let volURL = (try? root.resourceValues(forKeys: [.volumeURLKey]).volume) ?? root
@@ -689,24 +767,25 @@ actor DiskScanner {
         return (used, total, volURL, isVolumeRoot)
     }
 
-    private struct FolderSizeResult {
+    private struct FolderSizeResult: Sendable {
         let bytes: Int64
         let inaccessiblePathCount: Int
     }
 
-    private func folderSize(
+    nonisolated private static func folderSize(
         at url: URL,
         rootVolumeUUID: String?,
         scanRoot: URL,
-        fileManager: FileManager
+        fileManager: FileManager,
+        resourceKeys: Set<URLResourceKey>
     ) -> FolderSizeResult {
         guard let values = try? url.resourceValues(forKeys: resourceKeys) else {
-            debugLog("Could not read resource values for \(url.path)")
+            Self.debugLog("Could not read resource values for \(url.path)")
             return FolderSizeResult(bytes: 0, inaccessiblePathCount: 1)
         }
         if values.isSymbolicLink == true { return FolderSizeResult(bytes: 0, inaccessiblePathCount: 0) }
         if values.isDirectory == true, values.isReadable == false {
-            debugLog("Could not read directory \(url.path)")
+            Self.debugLog("Could not read directory \(url.path)")
             return FolderSizeResult(bytes: 0, inaccessiblePathCount: 1)
         }
         if values.isRegularFile == true {
@@ -719,19 +798,21 @@ actor DiskScanner {
             return FolderSizeResult(bytes: 0, inaccessiblePathCount: 0)
         }
 
-        return scanDirectory(
+        return Self.scanDirectory(
             at: url,
             rootVolumeUUID: rootVolumeUUID,
             scanRoot: scanRoot,
-            fileManager: fileManager
+            fileManager: fileManager,
+            resourceKeys: resourceKeys
         )
     }
 
-    private func scanDirectory(
+    nonisolated private static func scanDirectory(
         at url: URL,
         rootVolumeUUID: String?,
         scanRoot: URL,
-        fileManager: FileManager
+        fileManager: FileManager,
+        resourceKeys: Set<URLResourceKey>
     ) -> FolderSizeResult {
         var size: Int64 = 0
         var inaccessiblePathCount = 0
@@ -740,7 +821,7 @@ actor DiskScanner {
             includingPropertiesForKeys: Array(resourceKeys),
             options: []
         ) else {
-            debugLog("Could not enumerate \(url.path)")
+            Self.debugLog("Could not enumerate \(url.path)")
             return FolderSizeResult(bytes: 0, inaccessiblePathCount: 1)
         }
 
@@ -748,12 +829,12 @@ actor DiskScanner {
             if Task.isCancelled {
                 return FolderSizeResult(bytes: size, inaccessiblePathCount: inaccessiblePathCount)
             }
-            if isNestedDataVolumeAlias(fileURL, scanRoot: scanRoot) {
+            if Self.isNestedDataVolumeAlias(fileURL, scanRoot: scanRoot) {
                 enumerator.skipDescendants()
                 continue
             }
             guard let v = try? fileURL.resourceValues(forKeys: resourceKeys) else {
-                debugLog("Resource value failure for \(fileURL.path)")
+                Self.debugLog("Resource value failure for \(fileURL.path)")
                 inaccessiblePathCount += 1
                 continue
             }
@@ -764,21 +845,22 @@ actor DiskScanner {
                 continue
             }
             if v.isDirectory == true, v.isReadable == false {
-                debugLog("Could not read directory \(fileURL.path)")
+                Self.debugLog("Could not read directory \(fileURL.path)")
                 inaccessiblePathCount += 1
                 enumerator.skipDescendants()
                 continue
             }
-            if !isOnSameVolume(v.volumeUUIDString, as: rootVolumeUUID) {
+            if !Self.isOnSameVolume(v.volumeUUIDString, as: rootVolumeUUID) {
                 enumerator.skipDescendants()
                 continue
             }
             if v.isDirectory == true, v.isHidden == true, !fileURL.lastPathComponent.hasPrefix(".") {
-                let hiddenResult = scanDirectory(
+                let hiddenResult = Self.scanDirectory(
                     at: fileURL,
                     rootVolumeUUID: rootVolumeUUID,
                     scanRoot: scanRoot,
-                    fileManager: fileManager
+                    fileManager: fileManager,
+                    resourceKeys: resourceKeys
                 )
                 size += hiddenResult.bytes
                 inaccessiblePathCount += hiddenResult.inaccessiblePathCount
@@ -792,7 +874,7 @@ actor DiskScanner {
         return FolderSizeResult(bytes: size, inaccessiblePathCount: inaccessiblePathCount)
     }
 
-    private func isSyntheticRootEntry(_ url: URL, root: URL) -> Bool {
+    nonisolated private static func isSyntheticRootEntry(_ url: URL, root: URL) -> Bool {
         guard root.standardizedFileURL.path == "/" else { return false }
         // Foundation can return `/.nofollow/` with a trailing slash even though
         // it is presented as a root child. Split the path while omitting empty
@@ -804,14 +886,14 @@ actor DiskScanner {
         return components.count == 1 && [".nofollow", ".resolve", ".vol"].contains(String(components[0]))
     }
 
-    private func isOnSameVolume(_ volumeUUID: String?, as rootVolumeUUID: String?) -> Bool {
+    nonisolated private static func isOnSameVolume(_ volumeUUID: String?, as rootVolumeUUID: String?) -> Bool {
         // The system and data mounts have different paths (/ and
         // /System/Volumes/Data) but share the same APFS volume UUID.
         guard let volumeUUID, let rootVolumeUUID else { return true }
         return volumeUUID == rootVolumeUUID
     }
 
-    private func isNestedDataVolumeAlias(_ url: URL, scanRoot: URL) -> Bool {
+    nonisolated private static func isNestedDataVolumeAlias(_ url: URL, scanRoot: URL) -> Bool {
         let dataVolumePath = "/System/Volumes/Data"
         let candidatePath = url.standardizedFileURL.path
         let scanRootPath = scanRoot.standardizedFileURL.path
@@ -819,7 +901,7 @@ actor DiskScanner {
         return scanRootPath != dataVolumePath && !scanRootPath.hasPrefix(dataVolumePath + "/")
     }
     
-    nonisolated private func debugLog(_ message: String) {
+    nonisolated private static func debugLog(_ message: String) {
         #if DEBUG
         print("[DiskScanner] \(message)")
         #endif
