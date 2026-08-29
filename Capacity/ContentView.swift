@@ -357,7 +357,9 @@ struct ContentView: View {
 
     private func openCurrentFolderInFinder() {
         guard let root = viewModel.scannedRoot else { return }
-        NSWorkspace.shared.open(root)
+        // Open through Finder directly so directories with document-like suffixes
+        // (for example, .UTM or .app) are not handed to a document association.
+        NSWorkspace.shared.activateFileViewerSelecting([root])
     }
 
     private func refreshCurrentFolder() {
