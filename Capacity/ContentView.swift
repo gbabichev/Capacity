@@ -9,6 +9,14 @@ struct FolderUsage: Identifiable {
     let isDirectory: Bool
 }
 
+private struct ScanVolume: Identifiable {
+    let url: URL
+    let name: String
+    let icon: String
+
+    var id: URL { url }
+}
+
 struct DiskScanResult {
     let usages: [FolderUsage]
     let inaccessiblePathCount: Int
@@ -190,15 +198,19 @@ struct ContentView: View {
                 ToolbarItem(placement: .primaryAction) {
                     Menu {
                         Button {
-                            viewModel.scan(root: URL(fileURLWithPath: "/"))
-                        } label: {
-                            Label("Scan Entire Disk", systemImage: "internaldrive")
-                        }
-
-                        Button {
                             viewModel.scan(root: FileManager.default.homeDirectoryForCurrentUser)
                         } label: {
-                            Label("Scan Home Folder", systemImage: "house")
+                            Label("Home", systemImage: "house")
+                        }
+
+                        Divider()
+
+                        ForEach(mountedScanVolumes) { volume in
+                            Button {
+                                viewModel.scan(root: volume.url)
+                            } label: {
+                                Label(volume.name, systemImage: volume.icon)
+                            }
                         }
 
                         Divider()
@@ -206,7 +218,7 @@ struct ContentView: View {
                         Button {
                             pickFolder()
                         } label: {
-                            Label("Choose Folder…", systemImage: "folder")
+                            Label("Pick a Folder…", systemImage: "folder")
                         }
                     } label: {
                         Label("Scan", systemImage: "magnifyingglass")
@@ -254,6 +266,40 @@ struct ContentView: View {
 
     private var currentNavigationSubtitle: String {
         viewModel.scannedRoot?.path ?? "Choose a folder to begin"
+    }
+
+    private var mountedScanVolumes: [ScanVolume] {
+        let resourceKeys: [URLResourceKey] = [.volumeNameKey]
+        var urls = FileManager.default.mountedVolumeURLs(
+            includingResourceValuesForKeys: resourceKeys,
+            options: []
+        ) ?? []
+
+        let root = URL(fileURLWithPath: "/").standardizedFileURL
+        urls.append(root)
+        var seen = Set<URL>()
+        var volumes: [ScanVolume] = []
+
+        for candidate in urls {
+            let url = candidate.standardizedFileURL
+            let path = url.path
+            guard path == "/" || path.hasPrefix("/Volumes/") else { continue }
+            guard seen.insert(url).inserted else { continue }
+
+            if path == "/" {
+                volumes.append(ScanVolume(url: url, name: "/", icon: "internaldrive"))
+            } else {
+                let values = try? url.resourceValues(forKeys: Set(resourceKeys))
+                let volumeName = values?.volumeName ?? url.lastPathComponent
+                volumes.append(ScanVolume(url: url, name: volumeName, icon: "externaldrive"))
+            }
+        }
+
+        return volumes.sorted { lhs, rhs in
+            if lhs.url.path == "/" { return true }
+            if rhs.url.path == "/" { return false }
+            return lhs.name.localizedCaseInsensitiveCompare(rhs.name) == .orderedAscending
+        }
     }
 
     private var statusBar: some View {
