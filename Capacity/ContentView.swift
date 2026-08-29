@@ -46,6 +46,8 @@ final class DiskUsageViewModel: ObservableObject {
     @Published var selectionTotalBytes: Int64 = 0
 
     private var scanTask: Task<Void, Never>?
+    private var scanDisplayTask: Task<Void, Never>?
+    private var scanGeneration = 0
     private let scanner = DiskScanner()
     private var history: [URL] = []
     private var scanCache: [URL: ScanSnapshot] = [:]
@@ -58,6 +60,10 @@ final class DiskUsageViewModel: ObservableObject {
     ) {
         scanTask?.cancel()
         scanTask = nil
+        scanDisplayTask?.cancel()
+        scanDisplayTask = nil
+        scanGeneration += 1
+        let generation = scanGeneration
 
         let root = root.standardizedFileURL
 
@@ -76,20 +82,25 @@ final class DiskUsageViewModel: ObservableObject {
             return
         }
 
-        folderUsage = []
         isScanning = true
         statusText = "Scanning \(root.path)..."
-        usedCapacityBytes = nil
-        totalCapacityBytes = nil
-        volumeRoot = nil
-        isVolumeRoot = false
-        inaccessiblePathCount = 0
-        selectionTotalBytes = 0
+
+        // Keep the current report visible briefly so fast scans replace it
+        // without flashing the empty-state view.
+        scanDisplayTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 150_000_000)
+            guard !Task.isCancelled, let self else { return }
+            guard self.scanGeneration == generation, self.isScanning else { return }
+            self.clearDisplayedReport()
+        }
 
         scanTask = Task {
             let scanResult = await scanner.computeUsage(at: root)
             let volumeInfo = await scanner.volumeUsage(for: root)
             guard !Task.isCancelled else { return }
+
+            scanDisplayTask?.cancel()
+            scanDisplayTask = nil
 
             let snapshot = ScanSnapshot(
                 folderUsage: scanResult.usages
@@ -115,8 +126,13 @@ final class DiskUsageViewModel: ObservableObject {
     }
 
     func cancelScan() {
+        guard isScanning else { return }
+        scanGeneration += 1
         scanTask?.cancel()
         scanTask = nil
+        scanDisplayTask?.cancel()
+        scanDisplayTask = nil
+        clearDisplayedReport()
         isScanning = false
         statusText = "Scan cancelled."
     }
@@ -124,6 +140,16 @@ final class DiskUsageViewModel: ObservableObject {
     func goBack() {
         guard let previous = history.popLast() else { return }
         scan(root: previous, appendHistory: false, preserveHistory: true)
+    }
+
+    private func clearDisplayedReport() {
+        folderUsage = []
+        usedCapacityBytes = nil
+        totalCapacityBytes = nil
+        volumeRoot = nil
+        isVolumeRoot = false
+        inaccessiblePathCount = 0
+        selectionTotalBytes = 0
     }
 
     private func apply(_ snapshot: ScanSnapshot, status: String) {
@@ -380,7 +406,7 @@ struct ContentView: View {
                             index.isMultiple(of: 2) ? Color.clear : Color.primary.opacity(0.035)
                         )
                         .onTapGesture {
-                            guard usage.isDirectory else { return }
+                            guard !viewModel.isScanning, usage.isDirectory else { return }
                             viewModel.scan(root: usage.url, appendHistory: true)
                         }
                     }
