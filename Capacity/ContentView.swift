@@ -353,6 +353,7 @@ struct ContentView: View {
     @State private var copyToastMessage: String?
     @State private var copyToastToken = UUID()
     @State private var pendingDeletion: PendingDeletion?
+    @State private var isDropTargeted = false
 
     var body: some View {
         NavigationStack {
@@ -363,6 +364,21 @@ struct ContentView: View {
                     .padding([.horizontal, .bottom], 16)
             }
             .frame(minWidth: 700, minHeight: 520)
+            .contentShape(Rectangle())
+            .dropDestination(for: URL.self) { urls, _ in
+                scanDroppedFolder(urls)
+            } isTargeted: {
+                isDropTargeted = $0
+            }
+            // The empty screen highlights its own border instead.
+            .overlay {
+                if isDropTargeted, canAcceptDrop, !displayedItems.isEmpty {
+                    RoundedRectangle(cornerRadius: 12)
+                        .stroke(Color.accentColor, lineWidth: 3)
+                        .padding(8)
+                        .allowsHitTesting(false)
+                }
+            }
             .safeAreaInset(edge: .bottom, spacing: 0) {
                 statusBar
             }
@@ -667,7 +683,12 @@ struct ContentView: View {
         Group {
             if displayedItems.isEmpty {
                 RoundedRectangle(cornerRadius: 12)
-                    .stroke(style: .init(lineWidth: 1, dash: [6, 8]))
+                    .stroke(
+                        isDropTargeted && canAcceptDrop ? Color.accentColor : Color.secondary,
+                        style: .init(lineWidth: isDropTargeted && canAcceptDrop ? 3 : 1, dash: [6, 8])
+                    )
+                    // Only outlined while a folder can be dropped on it.
+                    .opacity(canAcceptDrop ? 1 : 0)
                     .overlay(
                         VStack(spacing: 8) {
                             if viewModel.isScanning {
@@ -700,7 +721,7 @@ struct ContentView: View {
                                     Image(systemName: "hand.wave")
                                         .font(.system(size: 28, weight: .regular))
                                         .foregroundColor(.secondary)
-                                    Text("Pick a folder or run a scan to see disk usage.")
+                                    Text("Drop a folder here, or run a scan to see disk usage.")
                                         .font(.subheadline)
                                         .foregroundColor(.secondary)
                                 }
@@ -708,7 +729,7 @@ struct ContentView: View {
                         }
                     )
                     .frame(maxWidth: .infinity, minHeight: 260)
-                    .padding([.horizontal, .top], 16)
+                    .padding(16)
             } else {
                 List {
                     ForEach(Array(displayedItems.enumerated()), id: \.element.id) { index, usage in
@@ -810,6 +831,19 @@ struct ContentView: View {
     private func showContainingFolder(of usage: FolderUsage) {
         viewModel.showsLargestFiles = false
         viewModel.scan(root: usage.url.deletingLastPathComponent(), appendHistory: true)
+    }
+
+    private var canAcceptDrop: Bool {
+        !viewModel.isScanning && !viewModel.isDeleting
+    }
+
+    private func scanDroppedFolder(_ urls: [URL]) -> Bool {
+        let folder = urls.first {
+            (try? $0.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory == true
+        }
+        guard canAcceptDrop, let folder else { return false }
+        viewModel.scan(root: folder)
+        return true
     }
 
     private func pickFolder() {

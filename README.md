@@ -19,7 +19,7 @@
 </p>
 
 ## Features
-- Scan entire disk, volume, Home, or specific folder.
+- Scan entire disk, volume, Home, or specific folder, or drag a folder onto the window.
 - Drill into folders by clicking rows; “Back” to return.
 - Native navigation bar shows the current path and opens the current folder in Finder.
 - Scan once, then browse: subfolders and Back use the earlier results instead of rescanning.
