@@ -1,6 +1,7 @@
 import SwiftUI
 import AppKit
 import Combine
+import DiskArbitration
 
 struct FolderUsage: Identifiable, Sendable {
     let id = UUID()
@@ -17,6 +18,27 @@ private struct ScanVolume: Identifiable {
     let icon: String
 
     var id: URL { url }
+
+    /// An SF Symbol showing what kind of volume is mounted at `url`.
+    static func icon(for url: URL) -> String {
+        let values = try? url.resourceValues(forKeys: [.volumeIsLocalKey, .volumeIsInternalKey])
+        if values?.volumeIsLocal == false {
+            return "network"
+        }
+        if isDiskImage(url) {
+            return "opticaldiscdrive"
+        }
+        return url.path == "/" || values?.volumeIsInternal == true ? "internaldrive" : "externaldrive"
+    }
+
+    private static func isDiskImage(_ url: URL) -> Bool {
+        guard
+            let session = DASessionCreate(nil),
+            let disk = DADiskCreateFromVolumePath(nil, session, url as CFURL),
+            let description = DADiskCopyDescription(disk) as? [String: Any]
+        else { return false }
+        return description[kDADiskDescriptionDeviceProtocolKey as String] as? String == "Virtual Interface"
+    }
 }
 
 private struct TopLevelScanResult: Sendable {
@@ -404,29 +426,37 @@ struct ContentView: View {
 
                 ToolbarItem(placement: .primaryAction) {
                     Menu {
-                        Button {
-                            viewModel.scan(root: FileManager.default.homeDirectoryForCurrentUser)
-                        } label: {
-                            Label("Home", systemImage: "house")
-                        }
-
-                        Divider()
-
-                        ForEach(mountedScanVolumes) { volume in
+                        // macOS can hide menu item icons unless asked for them.
+                        Group {
                             Button {
-                                viewModel.scan(root: volume.url)
+                                viewModel.scan(root: FileManager.default.homeDirectoryForCurrentUser)
                             } label: {
-                                Label(volume.name, systemImage: volume.icon)
+                                Label("Home", systemImage: "house")
+                            }
+
+                            // The startup disk, "/", sorts first and sits with Home.
+                            let volumes = mountedScanVolumes
+                            ForEach(volumes.prefix(1)) { volume in
+                                volumeButton(volume)
+                            }
+
+                            Divider()
+
+                            if volumes.count > 1 {
+                                ForEach(volumes.dropFirst()) { volume in
+                                    volumeButton(volume)
+                                }
+
+                                Divider()
+                            }
+
+                            Button {
+                                pickFolder()
+                            } label: {
+                                Label("Pick a Folder…", systemImage: "folder")
                             }
                         }
-
-                        Divider()
-
-                        Button {
-                            pickFolder()
-                        } label: {
-                            Label("Pick a Folder…", systemImage: "folder")
-                        }
+                        .labelStyle(.titleAndIcon)
                     } label: {
                         Label("Scan", systemImage: "magnifyingglass")
                     }
@@ -533,7 +563,8 @@ struct ContentView: View {
         let resourceKeys: [URLResourceKey] = [.volumeNameKey]
         var urls = FileManager.default.mountedVolumeURLs(
             includingResourceValuesForKeys: resourceKeys,
-            options: []
+            // Leaves out volumes Finder hides too, such as Recovery.
+            options: [.skipHiddenVolumes]
         ) ?? []
 
         let root = URL(fileURLWithPath: "/").standardizedFileURL
@@ -547,19 +578,28 @@ struct ContentView: View {
             guard path == "/" || path.hasPrefix("/Volumes/") else { continue }
             guard seen.insert(url).inserted else { continue }
 
+            let name: String
             if path == "/" {
-                volumes.append(ScanVolume(url: url, name: "/", icon: "internaldrive"))
+                name = "/"
             } else {
                 let values = try? url.resourceValues(forKeys: Set(resourceKeys))
-                let volumeName = values?.volumeName ?? url.lastPathComponent
-                volumes.append(ScanVolume(url: url, name: volumeName, icon: "externaldrive"))
+                name = values?.volumeName ?? url.lastPathComponent
             }
+            volumes.append(ScanVolume(url: url, name: name, icon: ScanVolume.icon(for: url)))
         }
 
         return volumes.sorted { lhs, rhs in
             if lhs.url.path == "/" { return true }
             if rhs.url.path == "/" { return false }
             return lhs.name.localizedCaseInsensitiveCompare(rhs.name) == .orderedAscending
+        }
+    }
+
+    private func volumeButton(_ volume: ScanVolume) -> some View {
+        Button {
+            viewModel.scan(root: volume.url)
+        } label: {
+            Label(volume.name, systemImage: volume.icon)
         }
     }
 
