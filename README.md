@@ -9,7 +9,7 @@
 
 <h2>See where your disk space is going — fast & native</h2>
 <br>
-<p><b>Capacity is a native macOS app</b> that scans any folder (or your whole disk) and shows which top-level items consume the most space. Click to drill down, track totals, and spot unaccounted system usage like snapshots.</p>
+<p><b>Capacity is a native macOS app</b> that scans any folder (or your whole disk) and shows which top-level items consume the most space. Click to drill down, track totals, and see where used space that isn't listed has gone.</p>
 
 </div>
 
@@ -33,13 +33,13 @@
 - Menu bar commands for Open Folder (⌘O), Back (⌘[) and Rescan (⌘R).
 - Offers to rescan (⌘R) once a meaningful share of a folder (1%, at least 100 MB) has changed since its scan.
 - Shows when each file or folder was last modified; for folders, the latest change to anything inside.
-- Shows per-item totals plus overall disk used/total with unaccounted system/snapshot space.
+- Shows per-item totals plus overall disk used/total and the space the scan doesn't list.
 - Hidden folders/packages included (e.g., Photos Library).
 
 ## Tutorial Summary
 
 ### 1. Grant Access (optional but recommended)
-- For full accuracy on protected paths, grant Full Disk Access in System Settings > Privacy & Security > Full Disk Access, then relaunch.
+- Without Full Disk Access, macOS hides many folders. Capacity asks at each launch until it is on; turn it on in System Settings > Privacy & Security > Full Disk Access, then relaunch.
 
 ### 2. Choose Where to Scan
 - Use the navigation bar’s Scan menu for Scan Entire Disk, Scan Home Folder, or Choose Folder….
@@ -47,8 +47,8 @@
 
 ### 3. Explore Results
 - Click any folder row to drill down; sizes are sorted largest first.
-- Totals section shows listed items, disk used/total, and unaccounted space (often Time Machine snapshots/purgeable).
-- Click “Unaccounted…” to see tmutil commands for listing or deleting local snapshots.
+- The bar under the list shows disk usage; click it for listed, used, free, and total.
+- Click “Where's the other … GB?” to see the other volumes sharing the disk, what the scan couldn't find, and, if there are any, Time Machine local snapshots.
 
 ## 🖥️ Install & Minimum Requirements
 

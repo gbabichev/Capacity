@@ -11,6 +11,8 @@ struct TotalsBar: View {
     let volumePath: String
     let isVolumeRoot: Bool
     let inaccessiblePathCount: Int
+    let hasFullDiskAccess: Bool
+    let onOpenFullDiskAccess: () -> Void
     let onExplainDifference: () -> Void
 
     @State private var showDetails = false
@@ -30,35 +32,52 @@ struct TotalsBar: View {
     }
 
     var body: some View {
-        Button {
-            showDetails.toggle()
-        } label: {
-            VStack(alignment: .leading, spacing: 4) {
-                ProgressView(value: usedFraction)
-                    .progressViewStyle(.linear)
-                HStack(spacing: 6) {
+        VStack(alignment: .leading, spacing: 4) {
+            ProgressView(value: usedFraction)
+                .progressViewStyle(.linear)
+                .contentShape(Rectangle())
+                .onTapGesture {
+                    showDetails.toggle()
+                }
+            HStack(spacing: 8) {
+                detailsButton {
                     Text("\(listedSummary) · \(bytes(usedBytes)) of \(bytes(totalBytes)) used · \(bytes(freeBytes)) free")
                         .monospacedDigit()
                         .lineLimit(1)
-                    Spacer()
-                    if inaccessiblePathCount > 0 {
-                        Label("\(inaccessiblePathCount) unreadable", systemImage: "exclamationmark.triangle")
-                            .lineLimit(1)
-                            .help("Some folders couldn't be read, so sizes are a lower bound")
-                    }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                if !hasFullDiskAccess {
+                    Button("Turn On Full Disk Access…", systemImage: "exclamationmark.triangle", action: onOpenFullDiskAccess)
+                        .controlSize(.small)
+                        .fixedSize()
+                        .help("macOS is hiding folders from Capacity. Turn access on, then quit and reopen.")
+                } else if inaccessiblePathCount > 0 {
+                    Label("\(inaccessiblePathCount) unreadable", systemImage: "exclamationmark.triangle")
+                        .lineLimit(1)
+                        .help("Some folders couldn't be read, so sizes are a lower bound")
+                }
+                detailsButton {
                     Label("Details", systemImage: "info.circle")
                         .lineLimit(1)
                 }
-                .font(.subheadline)
-                .foregroundStyle(.secondary)
             }
-            .contentShape(Rectangle())
+            .font(.subheadline)
+            .foregroundStyle(.secondary)
         }
-        .buttonStyle(.plain)
-        .help("Show disk usage details")
         .popover(isPresented: $showDetails, arrowEdge: .top) {
             details
         }
+    }
+
+    private func detailsButton(@ViewBuilder label: () -> some View) -> some View {
+        Button {
+            showDetails.toggle()
+        } label: {
+            label()
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help("Show disk usage details")
     }
 
     private var details: some View {
@@ -74,7 +93,7 @@ struct TotalsBar: View {
                 .foregroundStyle(.secondary)
 
             if isVolumeRoot, usedBytes > listedBytes {
-                Button("Difference from listed items: \(bytes(usedBytes - listedBytes))…") {
+                Button("Where's the other \(bytes(usedBytes - listedBytes))?") {
                     showDetails = false
                     onExplainDifference()
                 }

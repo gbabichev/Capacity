@@ -79,6 +79,7 @@ final class DiskUsageViewModel: ObservableObject {
     @Published var volumeRoot: URL?
     @Published var isVolumeRoot = false
     @Published var inaccessiblePathCount = 0
+    @Published var hasFullDiskAccess = true
     @Published var canGoBack = false
     @Published var selectionTotalBytes: Int64 = 0
     /// Set when the displayed folder's size has moved noticeably since the scan.
@@ -361,6 +362,7 @@ final class DiskUsageViewModel: ObservableObject {
         volumeRoot = volumeInfo?.volume
         isVolumeRoot = volumeInfo?.isVolumeRoot ?? false
         inaccessiblePathCount = report.inaccessiblePathCount
+        hasFullDiskAccess = SpaceBreakdown.hasFullDiskAccess
         selectionTotalBytes = report.usages.reduce(into: Int64(0)) { $0 += $1.bytes }
         isScanning = false
         statusText = status
@@ -408,8 +410,10 @@ private struct PendingDeletion {
 
 struct ContentView: View {
     @StateObject private var viewModel = DiskUsageViewModel()
-    @AppStorage("showFullDiskAccessPrompt") private var showFullDiskAccessPrompt = true
+    // Asked on every launch until access is turned on.
+    @State private var showFullDiskAccessPrompt = !SpaceBreakdown.hasFullDiskAccess
     @State private var showUnaccountedHelp = false
+    @State private var copiedAppLocation = false
     @State private var copyToastMessage: String?
     @State private var copyToastToken = UUID()
     @State private var pendingDeletion: PendingDeletion?
@@ -447,30 +451,52 @@ struct ContentView: View {
                 statusBar
             }
             .sheet(isPresented: $showFullDiskAccessPrompt) {
-                VStack(alignment: .leading, spacing: 16) {
-                    Text("Allow Full Disk Access")
+                VStack(spacing: 12) {
+                    Image(systemName: "lock.shield")
+                        .font(.system(size: 44))
+                        .foregroundStyle(.tint)
+                    Text("Turn On Full Disk Access")
                         .font(.title2.weight(.semibold))
-                    Text("""
-                    For the best results please grant Full Disk Access to this app in System Settings > Privacy & Security > Full Disk Access, then relaunch.
-                    """)
-                    .fixedSize(horizontal: false, vertical: true)
+                    Text("Without it, macOS hides many folders from Capacity, including other apps' data, so sizes can be far too small.")
+                        .multilineTextAlignment(.center)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Text("In Settings, choose Full Disk Access. If Capacity isn't listed, click +, press ⇧⌘G, paste the app's location, and press Return. Switch it on, then quit and reopen the app.")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                        .fixedSize(horizontal: false, vertical: true)
                     HStack {
+                        Button("Close") {
+                            showFullDiskAccessPrompt = false
+                        }
+                        .keyboardShortcut(.cancelAction)
                         Button("Open Settings") {
                             openFullDiskAccessSettings()
-                            showFullDiskAccessPrompt = false
                         }
-                        Button("Got it") {
-                            showFullDiskAccessPrompt = false
-                        }
+                        .keyboardShortcut(.defaultAction)
                     }
                     .padding(.top, 8)
+                    Button(copiedAppLocation ? "Copied" : "Copy App Location") {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(Bundle.main.bundlePath, forType: .string)
+                        copiedAppLocation = true
+                    }
+                    .buttonStyle(.link)
                 }
                 .padding(24)
-                .frame(width: 420)
+                .frame(width: 400)
             }
             .sheet(isPresented: $showUnaccountedHelp) {
-                UnaccountedHelpView()
-                    .frame(width: 420)
+                if let volume = viewModel.volumeRoot,
+                   let used = viewModel.usedCapacityBytes {
+                    SpaceBreakdownView(
+                        volume: volume,
+                        usedBytes: used,
+                        listedBytes: viewModel.selectionTotalBytes,
+                        inaccessiblePathCount: viewModel.inaccessiblePathCount,
+                        onOpenFullDiskAccess: openFullDiskAccessSettings
+                    )
+                }
             }
             .alert(
                 pendingDeletion.map { deletionTitle($0) } ?? "",
@@ -1139,7 +1165,9 @@ struct ContentView: View {
     }
     
     private func openFullDiskAccessSettings() {
-        guard let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles") else {
+        // macOS 27.3 only scrolls to the Full Disk Access row; earlier versions
+        // open the list itself.
+        guard let url = URL(string: "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_AllFiles") else {
             return
         }
         NSWorkspace.shared.open(url)
@@ -1157,6 +1185,8 @@ struct ContentView: View {
                 volumePath: viewModel.volumeRoot?.path ?? viewModel.scannedRoot?.path ?? "/",
                 isVolumeRoot: viewModel.isVolumeRoot,
                 inaccessiblePathCount: viewModel.inaccessiblePathCount,
+                hasFullDiskAccess: viewModel.hasFullDiskAccess,
+                onOpenFullDiskAccess: { showFullDiskAccessPrompt = true },
                 onExplainDifference: { showUnaccountedHelp = true }
             )
             .padding([.horizontal, .bottom], 16)
@@ -1169,111 +1199,6 @@ private func bytesString(_ bytes: Int64) -> String {
     formatter.allowedUnits = [.useBytes, .useKB, .useMB, .useGB, .useTB]
     formatter.countStyle = .file
     return formatter.string(fromByteCount: bytes)
-}
-
-private struct CopyableCommand: View {
-    let command: String
-    @State private var copied = false
-
-    init(_ command: String) {
-        self.command = command
-    }
-
-    var body: some View {
-        Button {
-            NSPasteboard.general.clearContents()
-            NSPasteboard.general.setString(command, forType: .string)
-            copied = true
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
-                copied = false
-            }
-        } label: {
-            HStack(spacing: 8) {
-                Text(command)
-                    .font(.system(.body, design: .monospaced))
-                    .foregroundColor(.primary)
-                Spacer()
-                if copied {
-                    Image(systemName: "checkmark.circle.fill")
-                        .foregroundColor(.green)
-                } else {
-                    Image(systemName: "doc.on.doc")
-                        .foregroundColor(.secondary)
-                }
-            }
-            .padding(8)
-            .background(
-                RoundedRectangle(cornerRadius: 8)
-                    .fill(Color.secondary.opacity(0.08))
-            )
-        }
-        .buttonStyle(.plain)
-    }
-}
-
-private struct UnaccountedHelpView: View {
-    @Environment(\.dismiss) private var dismiss
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack {
-                Spacer()
-                Button {
-                    dismiss()
-                } label: {
-                    Image(systemName: "xmark")
-                }
-                .buttonStyle(.borderless)
-                .controlSize(.small)
-                .keyboardShortcut(.cancelAction)
-                .accessibilityLabel("Close")
-                .help("Close")
-            }
-
-            Text("Why can this differ from listed items?")
-                .font(.title3.weight(.semibold))
-            Text("""
-            The listed total is the sum of each file's allocated bytes. The filesystem number is the volume's allocation counter, so these values are not expected to add exactly. The difference can include protected data, APFS metadata and reserved space, reclaimable system data, or local snapshots. Mounted volumes are excluded from a volume scan so they are not counted twice.
-            """)
-                .foregroundColor(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-
-            Text("Capacity uses decimal GB. Terminal tools such as du -h may show binary GiB; 364 GiB is about 391 GB.")
-                .font(.footnote)
-                .foregroundColor(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-
-            Divider()
-
-            VStack(alignment: .leading, spacing: 8) {
-                Text("List local snapshots:")
-                    .font(.headline)
-                CopyableCommand("tmutil listlocalsnapshots /")
-            }
-
-            VStack(alignment: .leading, spacing: 8) {
-                Text("Delete a snapshot (replace <id> with the one you want to remove):")
-                    .font(.headline)
-                CopyableCommand("tmutil deletelocalsnapshots <id>")
-                Text("Example: sudo tmutil deletelocalsnapshots 2024-11-23-120000")
-                    .font(.footnote)
-                    .foregroundColor(.secondary)
-            }
-            
-            VStack(alignment: .leading, spacing: 8) {
-                Text("Delete ALL snapshots")
-                    .font(.headline)
-                CopyableCommand("tmutil deletelocalsnapshots /")
-            }
-
-            Text("Be cautious when deleting snapshots; keep any you might need for recovery.")
-                .font(.footnote)
-                .foregroundColor(.secondary)
-
-            Spacer()
-        }
-        .padding(24)
-    }
 }
 
 actor DiskScanner {
@@ -1451,19 +1376,26 @@ actor DiskScanner {
         let directory = DirectoryNode()
         let ownDate = try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
         directory.newest = DirectoryNode.believable(ownDate)
+        // The directories from `url` down to the parent of the current item.
+        // Each one's totals are added to its parent once it has been walked.
+        var stack = [directory]
         guard let enumerator = fileManager.enumerator(
             at: url,
             includingPropertiesForKeys: Array(resourceKeys),
-            options: []
+            options: [],
+            // Folders that macOS refuses to open look readable until listed,
+            // and are skipped silently without this. The refused folder is
+            // always the one most recently added to the stack.
+            errorHandler: { _, _ in
+                stack[stack.count - 1].inaccessiblePathCount += 1
+                return true
+            }
         ) else {
             Self.debugLog("Could not enumerate \(url.path)")
             directory.inaccessiblePathCount = 1
             return directory
         }
 
-        // The directories from `url` down to the parent of the current item.
-        // Each one's totals are added to its parent once it has been walked.
-        var stack = [directory]
         func close(downTo depth: Int) {
             while stack.count > depth {
                 let finished = stack.removeLast()
