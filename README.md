@@ -31,7 +31,7 @@
 - Warns before deleting folders that macOS or apps depend on.
 - Right-click an item to show it in Finder, copy its path, move it to the Trash, or delete it.
 - Menu bar commands for Open Folder (⌘O), Back (⌘[) and Rescan (⌘R).
-- Offers to rescan (⌘R) once about 100 MB has changed since a scan.
+- Offers to rescan (⌘R) once a meaningful share of a folder (1%, at least 100 MB) has changed since its scan.
 - Shows when each file or folder was last modified; for folders, the latest change to anything inside.
 - Shows per-item totals plus overall disk used/total with unaccounted system/snapshot space.
 - Hidden folders/packages included (e.g., Photos Library).

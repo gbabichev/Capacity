@@ -42,10 +42,12 @@ struct TotalsBar: View {
                         .lineLimit(1)
                     Spacer()
                     if inaccessiblePathCount > 0 {
-                        Image(systemName: "exclamationmark.triangle")
-                            .help("Some folders couldn't be read")
+                        Label("\(inaccessiblePathCount) unreadable", systemImage: "exclamationmark.triangle")
+                            .lineLimit(1)
+                            .help("Some folders couldn't be read, so sizes are a lower bound")
                     }
-                    Image(systemName: "info.circle")
+                    Label("Details", systemImage: "info.circle")
+                        .lineLimit(1)
                 }
                 .font(.subheadline)
                 .foregroundStyle(.secondary)

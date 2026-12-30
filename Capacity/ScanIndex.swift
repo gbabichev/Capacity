@@ -51,8 +51,11 @@ actor ScanIndex {
     /// Bumped when the trees change, to discard measurements of the old ones.
     private var revision = 0
 
-    /// New folders are measured only far enough to know they matter.
-    nonisolated static let significantBytes: Int64 = 100_000_000
+    /// How much must change before a rescan is worth offering: 1% of the folder,
+    /// but at least 100 MB. A busy disk writes that much in minutes.
+    nonisolated static func significantBytes(forFolderOf bytes: Int64) -> Int64 {
+        max(100_000_000, bytes / 100)
+    }
 
     /// Maps the different spellings macOS uses for a path onto a single one.
     nonisolated static func key(for path: String) -> String {
@@ -292,15 +295,18 @@ actor ScanIndex {
         return files.sorted { $0.bytes > $1.bytes }
     }
 
-    /// Roughly how many bytes under a folder differ from what the scan found.
+    /// Roughly how many bytes of the sizes listed for a folder are now wrong.
     func changedBytes(under url: URL) async -> Int64 {
         await measureChanges()
         let key = Self.key(for: url.path)
-        return drift.reduce(into: 0) { total, entry in
-            if Self.contains(key, entry.key) {
-                total += entry.value
-            }
+        // Net the changes within each listed item first, so that files being
+        // rotated or replaced inside it cancel out.
+        var items: [String: Int64] = [:]
+        for (path, difference) in drift where Self.contains(key, path) {
+            let item = Self.components(of: path, below: key).first ?? ""
+            items[item, default: 0] += difference
         }
+        return items.values.reduce(0) { $0 + abs($1) }
     }
 
     /// What the scan recorded about one directory, copied so that the disk can
@@ -382,7 +388,7 @@ actor ScanIndex {
                 if recorded.folders[name] == nil,
                    values.volumeUUIDString == volume,
                    !skipped.contains((path as NSString).appendingPathComponent(name)) {
-                    newFolderBytes += size(of: child, upTo: significantBytes)
+                    newFolderBytes += size(of: child)
                 }
             }
         }
@@ -392,10 +398,12 @@ actor ScanIndex {
             }
         }
         // A renamed folder is both new and removed, which cancels out.
-        return abs(fileBytes - recorded.fileBytes + newFolderBytes - removedBytes)
+        return fileBytes - recorded.fileBytes + newFolderBytes - removedBytes
     }
 
-    nonisolated private static func size(of folder: URL, upTo limit: Int64) -> Int64 {
+    /// The size of a folder created since the scan. Very large ones are only
+    /// partly counted, to keep this check cheap.
+    nonisolated private static func size(of folder: URL) -> Int64 {
         let resourceKeys: Set<URLResourceKey> = [.isRegularFileKey, .totalFileAllocatedSizeKey]
         guard let enumerator = FileManager.default.enumerator(
             at: folder,
@@ -410,7 +418,7 @@ actor ScanIndex {
                 bytes += Int64(values?.totalFileAllocatedSize ?? 0)
             }
             items += 1
-            if bytes >= limit || items >= 20_000 { break }
+            if items >= 50_000 { break }
         }
         return bytes
     }

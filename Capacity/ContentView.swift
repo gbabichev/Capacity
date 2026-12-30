@@ -259,7 +259,8 @@ final class DiskUsageViewModel: ObservableObject {
         guard !isScanning, let root = scannedRoot else { return }
         let bytes = await index.changedBytes(under: root)
         guard !isScanning, scannedRoot == root else { return }
-        changedBytes = bytes >= ScanIndex.significantBytes ? bytes : nil
+        let threshold = ScanIndex.significantBytes(forFolderOf: selectionTotalBytes)
+        changedBytes = bytes >= threshold ? bytes : nil
     }
 
     /// Moves items to the Trash, or removes them for good if `permanently` is set.
