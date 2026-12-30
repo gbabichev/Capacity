@@ -19,6 +19,7 @@ struct CapacityApp: App {
                 }
         }
         .commands {
+            WindowCommands()
             CommandGroup(replacing: .appInfo) {
                 Button {
                     showAbout = true

@@ -248,7 +248,7 @@ actor ScanIndex {
     }
 
     /// The largest files anywhere below a scanned folder. Nil if not scanned.
-    func largestFiles(under url: URL, limit: Int = 200) -> [FolderUsage]? {
+    func largestFiles(under url: URL, matching query: String = "", limit: Int = 200) -> [FolderUsage]? {
         guard let root = node(at: Self.key(for: url.path)) else { return nil }
 
         var found: [(path: String, bytes: Int64)] = []
@@ -256,7 +256,7 @@ actor ScanIndex {
         func collect(_ node: DirectoryNode) {
             if !node.largeFiles.isEmpty {
                 let prefix = folders.map { $0 + "/" }.joined()
-                for file in node.largeFiles {
+                for file in node.largeFiles where query.isEmpty || file.name.localizedStandardContains(query) {
                     found.append((prefix + file.name, file.bytes))
                 }
             }

@@ -2,6 +2,7 @@ import SwiftUI
 import AppKit
 import Combine
 import DiskArbitration
+import QuickLook
 
 struct FolderUsage: Identifiable, Sendable {
     var id: String { url.path }
@@ -90,6 +91,14 @@ final class DiskUsageViewModel: ObservableObject {
     @Published var progressFraction: Double?
     /// Nil while loading.
     @Published var largestFiles: [FolderUsage]?
+    /// Filters the list by name.
+    @Published var searchText = "" {
+        didSet {
+            if searchText != oldValue, showsLargestFiles {
+                loadLargestFiles()
+            }
+        }
+    }
     @Published var showsLargestFiles = false {
         didSet { loadLargestFiles() }
     }
@@ -137,6 +146,9 @@ final class DiskUsageViewModel: ObservableObject {
         }
 
         pendingScrollName = scrollName
+        if root != scannedRoot {
+            searchText = ""
+        }
         scannedRoot = root
         canGoBack = !history.isEmpty
         isScanning = false
@@ -250,35 +262,47 @@ final class DiskUsageViewModel: ObservableObject {
         changedBytes = bytes >= ScanIndex.significantBytes ? bytes : nil
     }
 
-    /// Moves an item to the Trash, or removes it for good if `permanently` is set.
-    func delete(_ usage: FolderUsage, permanently: Bool) {
-        guard !isScanning, !isDeleting else { return }
-        let url = usage.url
-        let name = url.lastPathComponent
+    /// Moves items to the Trash, or removes them for good if `permanently` is set.
+    func delete(_ usages: [FolderUsage], permanently: Bool) {
+        guard !isScanning, !isDeleting, let first = usages.first else { return }
+        let subject = usages.count == 1 ? first.url.lastPathComponent : "\(usages.count) items"
         isDeleting = true
-        statusText = permanently ? "Deleting \(name)..." : "Moving \(name) to the Trash..."
+        statusText = permanently ? "Deleting \(subject)..." : "Moving \(subject) to the Trash..."
 
         Task {
-            do {
-                let destination = try await Task.detached(priority: .userInitiated) { () throws -> URL? in
-                    if permanently {
-                        try FileManager.default.removeItem(at: url)
-                        return nil
-                    }
-                    var trashed: NSURL?
-                    try unsafe FileManager.default.trashItem(at: url, resultingItemURL: &trashed)
-                    return trashed as URL?
-                }.value
-                await index.remove(url, bytes: usage.bytes, movedTo: destination)
-                largestFiles?.removeAll { $0.url.path == url.path || $0.url.path.hasPrefix(url.path + "/") }
-                await reloadAfterDeletion(
-                    status: permanently ? "Deleted \(name)." : "Moved \(name) to the Trash."
-                )
-            } catch {
-                // A failed delete can still have removed part of a folder.
-                await index.markChanged([url.path, url.deletingLastPathComponent().path])
-                await reloadAfterDeletion(status: "Could not delete \(name).")
-                deletionError = error.localizedDescription
+            var failures: [String] = []
+            for usage in usages {
+                let url = usage.url
+                do {
+                    let destination = try await Task.detached(priority: .userInitiated) { () throws -> URL? in
+                        if permanently {
+                            try FileManager.default.removeItem(at: url)
+                            return nil
+                        }
+                        var trashed: NSURL?
+                        try unsafe FileManager.default.trashItem(at: url, resultingItemURL: &trashed)
+                        return trashed as URL?
+                    }.value
+                    await index.remove(url, bytes: usage.bytes, movedTo: destination)
+                    largestFiles?.removeAll { $0.url.path == url.path || $0.url.path.hasPrefix(url.path + "/") }
+                } catch {
+                    // A failed delete can still have removed part of a folder.
+                    await index.markChanged([url.path, url.deletingLastPathComponent().path])
+                    failures.append(error.localizedDescription)
+                }
+            }
+
+            let status: String
+            if failures.isEmpty {
+                status = permanently ? "Deleted \(subject)." : "Moved \(subject) to the Trash."
+            } else if usages.count == 1 {
+                status = "Could not delete \(subject)."
+            } else {
+                status = "Could not delete \(failures.count) of \(usages.count) items."
+            }
+            await reloadAfterDeletion(status: status)
+            if let failure = failures.first {
+                deletionError = usages.count == 1 ? failure : "\(status) \(failure)"
             }
             isDeleting = false
         }
@@ -346,24 +370,37 @@ final class DiskUsageViewModel: ObservableObject {
     private func loadLargestFiles() {
         // Loaded even while hidden, so switching to it is immediate.
         guard !isScanning, let root = scannedRoot else { return }
+        let query = searchText
         Task {
-            let files = await index.largestFiles(under: root)
-            guard scannedRoot == root, !isScanning else { return }
+            let files = await index.largestFiles(under: root, matching: query)
+            guard scannedRoot == root, searchText == query, !isScanning else { return }
             largestFiles = files ?? []
         }
     }
 }
 
 private struct PendingDeletion {
-    let usage: FolderUsage
+    let items: [FolderUsage]
     let permanently: Bool
-    let warning: String?
+    let warnings: [String]
+    /// Set when some of this shares storage, so less than its size is freed.
     let reclaimableBytes: Int64?
 
-    init(usage: FolderUsage, permanently: Bool, reclaimableBytes: Int64? = nil) {
-        self.usage = usage
+    var totalBytes: Int64 {
+        items.reduce(0) { $0 + $1.bytes }
+    }
+
+    init(items: [FolderUsage], permanently: Bool, reclaimableBytes: Int64? = nil) {
+        self.items = items
         self.permanently = permanently
-        warning = DeletionSafety.warning(for: usage.url) ?? DeletionSafety.bundleWarning(for: usage.url)
+        var warnings: [String] = []
+        for item in items {
+            let warning = DeletionSafety.warning(for: item.url) ?? DeletionSafety.bundleWarning(for: item.url)
+            if let warning, !warnings.contains(warning) {
+                warnings.append(warning)
+            }
+        }
+        self.warnings = warnings
         self.reclaimableBytes = reclaimableBytes
     }
 }
@@ -376,6 +413,11 @@ struct ContentView: View {
     @State private var copyToastToken = UUID()
     @State private var pendingDeletion: PendingDeletion?
     @State private var isDropTargeted = false
+    @AppStorage("listOrder") private var listOrder = ListOrder.size
+    @AppStorage("listOrderReversed") private var listOrderReversed = false
+    @State private var selection: Set<String> = []
+    @State private var previewURL: URL?
+    @FocusState private var listFocused: Bool
 
     var body: some View {
         NavigationStack {
@@ -383,7 +425,6 @@ struct ContentView: View {
             VStack(alignment: .leading, spacing: 8) {
                 list
                 totals
-                    .padding([.horizontal, .bottom], 16)
             }
             .frame(minWidth: 700, minHeight: 520)
             .contentShape(Rectangle())
@@ -439,7 +480,7 @@ struct ContentView: View {
                 presenting: pendingDeletion
             ) { deletion in
                 Button(deletionButtonTitle(deletion), role: .destructive) {
-                    viewModel.delete(deletion.usage, permanently: deletion.permanently)
+                    viewModel.delete(deletion.items, permanently: deletion.permanently)
                 }
                 Button("Cancel", role: .cancel) {}
             } message: { deletion in
@@ -455,6 +496,19 @@ struct ContentView: View {
                 Button("OK", role: .cancel) {}
             } message: {
                 Text(viewModel.deletionError ?? "")
+            }
+            .searchable(text: $viewModel.searchText, placement: .toolbar, prompt: "Filter by Name")
+            // One file at a time: giving Quick Look a collection that changes
+            // under it, as filtering or deleting would, crashes the app.
+            .quickLookPreview($previewURL)
+            // Follows the selection, and closes once nothing selected is visible.
+            .onChange(of: selectedItems.map(\.id)) {
+                if previewURL != nil {
+                    previewURL = selectedItems.first?.url
+                }
+            }
+            .onChange(of: viewModel.showsLargestFiles) {
+                selection = []
             }
             .navigationTitle(currentNavigationTitle)
             .navigationSubtitle(currentNavigationSubtitle)
@@ -477,6 +531,11 @@ struct ContentView: View {
                     .pickerStyle(.segmented)
                     .help("Show folder sizes or the largest files")
                     .disabled(viewModel.scannedRoot == nil)
+                }
+
+                // Keeps the switch centered and pushes the rest over to the filter field.
+                if #available(macOS 26.0, *) {
+                    ToolbarSpacer(.flexible)
                 }
 
                 ToolbarItem(placement: .primaryAction) {
@@ -513,37 +572,54 @@ struct ContentView: View {
                         }
                         .labelStyle(.titleAndIcon)
                     } label: {
-                        Label("Scan", systemImage: "magnifyingglass")
+                        Label("Scan", systemImage: "externaldrive")
                     }
+                    .help("Scan a folder or disk")
                     .disabled(viewModel.isScanning)
                 }
 
                 ToolbarItem(placement: .primaryAction) {
                     Menu {
-                        Button {
-                            copyCurrentFolderPath()
-                        } label: {
-                            Label("Copy Path to Clipboard", systemImage: "doc.on.doc")
+                        Group {
+                            Picker("Sort By", selection: $listOrder) {
+                                ForEach(ListOrder.allCases, id: \.self) { order in
+                                    Text(order.rawValue).tag(order)
+                                }
+                            }
+                            .pickerStyle(.inline)
+                            Toggle("Reverse Order", isOn: $listOrderReversed)
+
+                            Divider()
+
+                            Button {
+                                openCurrentFolderInFinder()
+                            } label: {
+                                Label("Open in Finder", systemImage: "folder")
+                            }
+                            .disabled(viewModel.scannedRoot == nil)
+                            Button {
+                                copyCurrentFolderPath()
+                            } label: {
+                                Label("Copy Path to Clipboard", systemImage: "doc.on.doc")
+                            }
+                            .disabled(viewModel.scannedRoot == nil)
+                            Button {
+                                refreshCurrentFolder()
+                            } label: {
+                                Label("Rescan", systemImage: "arrow.clockwise")
+                            }
+                            .disabled(viewModel.scannedRoot == nil || viewModel.isScanning)
                         }
+                        .labelStyle(.titleAndIcon)
                     } label: {
-                        Label("Open in Finder", systemImage: "folder")
-                    } primaryAction: {
-                        openCurrentFolderInFinder()
+                        Label("More", systemImage: "ellipsis")
                     }
-                    .disabled(viewModel.scannedRoot == nil)
+                    .menuIndicator(.hidden)
+                    .help("Sorting and folder actions")
                 }
 
-                ToolbarItemGroup(placement: .primaryAction) {
-                    Button {
-                        refreshCurrentFolder()
-                    } label: {
-                        Image(systemName: "arrow.clockwise")
-                    }
-                    .help("Rescan current folder")
-                    .keyboardShortcut("r")
-                    .disabled(viewModel.scannedRoot == nil || viewModel.isScanning)
-
-                    if viewModel.isScanning {
+                if viewModel.isScanning {
+                    ToolbarItem(placement: .primaryAction) {
                         Button {
                             viewModel.cancelScan()
                         } label: {
@@ -572,21 +648,28 @@ struct ContentView: View {
             }
         }
         .animation(.easeInOut(duration: 0.2), value: copyToastMessage != nil)
+        .focusedSceneValue(\.windowActions, windowActions)
     }
 
     private func deletionButtonTitle(_ deletion: PendingDeletion) -> String {
         let title = deletion.permanently ? "Delete" : "Move to Trash"
-        return deletion.warning == nil ? title : title + " Anyway"
+        return deletion.warnings.isEmpty ? title : title + " Anyway"
     }
 
     private func deletionMessage(_ deletion: PendingDeletion) -> String {
-        var paragraphs: [String] = []
-        if let warning = deletion.warning {
-            paragraphs.append("⚠️ " + warning)
+        var paragraphs = deletion.warnings.map { "⚠️ " + $0 }
+        if deletion.items.count == 1 {
+            paragraphs.append("\(deletion.items[0].url.path)\n\(bytesString(deletion.totalBytes))")
+        } else {
+            var names = deletion.items.prefix(8).map(\.url.lastPathComponent)
+            if deletion.items.count > names.count {
+                names.append("and \(deletion.items.count - names.count) more")
+            }
+            paragraphs.append(names.joined(separator: "\n"))
+            paragraphs.append("\(bytesString(deletion.totalBytes)) in total")
         }
-        paragraphs.append("\(deletion.usage.url.path)\n\(bytesString(deletion.usage.bytes))")
         if let reclaimable = deletion.reclaimableBytes {
-            paragraphs.append("This file shares storage with other copies, so deleting it frees only about \(bytesString(reclaimable)).")
+            paragraphs.append("Some of this shares storage with other copies, so deleting it frees only about \(bytesString(reclaimable)).")
         }
         paragraphs.append(deletion.permanently
             ? "This can't be undone."
@@ -595,10 +678,20 @@ struct ContentView: View {
     }
 
     private func deletionTitle(_ deletion: PendingDeletion) -> String {
-        let name = deletion.usage.url.lastPathComponent
+        let subject = deletion.items.count == 1
+            ? "“\(deletion.items[0].url.lastPathComponent)”"
+            : "\(deletion.items.count) items"
         return deletion.permanently
-            ? "Permanently delete “\(name)”?"
-            : "Move “\(name)” to the Trash?"
+            ? "Permanently delete \(subject)?"
+            : "Move \(subject) to the Trash?"
+    }
+
+    private var windowActions: WindowActions {
+        WindowActions(
+            openFolder: viewModel.isScanning ? nil : { pickFolder() },
+            goBack: viewModel.canGoBack ? { viewModel.goBack() } : nil,
+            rescan: viewModel.scannedRoot == nil || viewModel.isScanning ? nil : { refreshCurrentFolder() }
+        )
     }
 
     private var currentNavigationTitle: String {
@@ -698,7 +791,23 @@ struct ContentView: View {
     }
 
     private var displayedItems: [FolderUsage] {
-        viewModel.showsLargestFiles ? viewModel.largestFiles ?? [] : viewModel.folderUsage
+        var items = viewModel.folderUsage
+        if viewModel.showsLargestFiles {
+            // Already filtered, so that the search covers every large file.
+            items = viewModel.largestFiles ?? []
+        } else if !viewModel.searchText.isEmpty {
+            items = items.filter { $0.url.lastPathComponent.localizedStandardContains(viewModel.searchText) }
+        }
+        return listOrder.sorted(items, reversed: listOrderReversed)
+    }
+
+    /// Only what is visible counts, so a filtered-out item is never acted on.
+    private var selectedItems: [FolderUsage] {
+        items(withIDs: selection)
+    }
+
+    private func items(withIDs ids: Set<String>) -> [FolderUsage] {
+        ids.isEmpty ? [] : displayedItems.filter { ids.contains($0.id) }
     }
 
     private var list: some View {
@@ -710,7 +819,7 @@ struct ContentView: View {
                         style: .init(lineWidth: isDropTargeted && canAcceptDrop ? 3 : 1, dash: [6, 8])
                     )
                     // Only outlined while a folder can be dropped on it.
-                    .opacity(canAcceptDrop && !isListingFiles ? 1 : 0)
+                    .opacity(canAcceptDrop && !isListingFiles && viewModel.searchText.isEmpty ? 1 : 0)
                     .overlay(
                         VStack(spacing: 8) {
                             if viewModel.isScanning {
@@ -730,6 +839,11 @@ struct ContentView: View {
                                         .font(.subheadline.monospacedDigit())
                                         .foregroundColor(.secondary)
                                 }
+                            } else if !viewModel.searchText.isEmpty, viewModel.scannedRoot != nil,
+                                      !viewModel.showsLargestFiles || viewModel.largestFiles != nil {
+                                Text("Nothing matches “\(viewModel.searchText)”.")
+                                    .font(.subheadline)
+                                    .foregroundColor(.secondary)
                             } else if viewModel.showsLargestFiles, viewModel.scannedRoot != nil {
                                 if viewModel.largestFiles == nil {
                                     ProgressView()
@@ -754,7 +868,7 @@ struct ContentView: View {
                     .padding(16)
             } else {
                 ScrollViewReader { proxy in
-                List {
+                List(selection: $selection) {
                     ForEach(Array(displayedItems.enumerated()), id: \.element.id) { index, usage in
                         HStack {
                             VStack(alignment: .leading, spacing: 4) {
@@ -795,26 +909,55 @@ struct ContentView: View {
                         .listRowBackground(
                             index.isMultiple(of: 2) ? Color.clear : Color.primary.opacity(0.035)
                         )
-                        .onTapGesture {
-                            guard !viewModel.isScanning else { return }
-                            if viewModel.showsLargestFiles {
-                                showContainingFolder(of: usage)
-                            } else if usage.isDirectory {
-                                viewModel.scan(root: usage.url, appendHistory: true)
-                            }
-                        }
-                        .contextMenu {
-                            rowMenu(for: usage)
-                        }
                     }
                 }
                 .listStyle(.inset)
+                .focused($listFocused)
+                // Right-click acts on the selection; double-click and Return open.
+                .contextMenu(forSelectionType: String.self) { ids in
+                    rowMenu(for: items(withIDs: ids))
+                } primaryAction: { ids in
+                    open(items(withIDs: ids))
+                }
+                .onKeyPress(.space) {
+                    guard let first = selectedItems.first else { return .ignored }
+                    previewURL = previewURL == nil ? first.url : nil
+                    return .handled
+                }
+                .onKeyPress(.rightArrow) {
+                    guard selectedItems.first?.isDirectory == true else { return .ignored }
+                    open(selectedItems)
+                    return .handled
+                }
+                .onKeyPress(.leftArrow) {
+                    guard viewModel.canGoBack else { return .ignored }
+                    viewModel.goBack()
+                    return .handled
+                }
+                // ⌘⌫, as in Finder.
+                .onKeyPress(keys: [.delete, KeyEquivalent("\u{7F}")]) { press in
+                    guard press.modifiers.contains(.command), !selectedItems.isEmpty else { return .ignored }
+                    askToTrash(selectedItems)
+                    return .handled
+                }
                 .onAppear {
+                    selection = []
+                    // Focus once the new list is in the window. Don't take the
+                    // keyboard away from the search field.
+                    if viewModel.searchText.isEmpty {
+                        // The flag can still be set from the previous list,
+                        // and setting it again would then do nothing.
+                        listFocused = false
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+                            listFocused = true
+                        }
+                    }
                     guard
                         !viewModel.showsLargestFiles,
                         let name = viewModel.scrollName,
                         let item = displayedItems.first(where: { $0.url.lastPathComponent == name })
                     else { return }
+                    selection = [item.id]
                     // The rows have to be laid out before they can be scrolled to.
                     DispatchQueue.main.async {
                         proxy.scrollTo(item.id, anchor: .center)
@@ -826,48 +969,83 @@ struct ContentView: View {
             }
         }
     }
-    @ViewBuilder
-    private func rowMenu(for usage: FolderUsage) -> some View {
-        Button {
-            NSWorkspace.shared.activateFileViewerSelecting([usage.url])
-        } label: {
-            Label("Show in Finder", systemImage: "folder")
-        }
-        Button {
-            copyPath(of: usage.url)
-        } label: {
-            Label("Copy Path", systemImage: "doc.on.doc")
-        }
 
+    private func open(_ items: [FolderUsage]) {
+        guard !viewModel.isScanning, items.count == 1, let item = items.first else { return }
         if viewModel.showsLargestFiles {
-            Button {
-                showContainingFolder(of: usage)
-            } label: {
-                Label("Show Containing Folder", systemImage: "arrow.turn.down.right")
-            }
-            .disabled(viewModel.isScanning)
+            showContainingFolder(of: item)
+        } else if item.isDirectory {
+            viewModel.scan(root: item.url, appendHistory: true)
         }
+    }
 
-        Divider()
+    private func askToTrash(_ items: [FolderUsage]) {
+        guard !viewModel.isScanning, !viewModel.isDeleting else { return }
+        pendingDeletion = PendingDeletion(items: items, permanently: false)
+    }
 
-        Group {
+    @ViewBuilder
+    private func rowMenu(for items: [FolderUsage]) -> some View {
+        if !items.isEmpty {
+            if items.count == 1, items[0].isDirectory, !viewModel.showsLargestFiles {
+                Button {
+                    open(items)
+                } label: {
+                    Label("Open", systemImage: "arrow.right.circle")
+                }
+                .disabled(viewModel.isScanning)
+            }
             Button {
-                pendingDeletion = PendingDeletion(usage: usage, permanently: false)
+                selection = Set(items.map(\.id))
+                previewURL = items[0].url
             } label: {
-                Label("Move to Trash…", systemImage: "trash")
+                Label("Quick Look", systemImage: "eye")
             }
-            Button(role: .destructive) {
-                confirmPermanentDeletion(of: usage)
+            Button {
+                NSWorkspace.shared.activateFileViewerSelecting(items.map(\.url))
             } label: {
-                Label("Delete Immediately…", systemImage: "trash.slash")
+                Label("Show in Finder", systemImage: "folder")
             }
+            Button {
+                copyPaths(of: items.map(\.url))
+            } label: {
+                Label(items.count == 1 ? "Copy Path" : "Copy Paths", systemImage: "doc.on.doc")
+            }
+
+            if viewModel.showsLargestFiles, items.count == 1 {
+                Button {
+                    showContainingFolder(of: items[0])
+                } label: {
+                    Label("Show Containing Folder", systemImage: "arrow.turn.down.right")
+                }
+                .disabled(viewModel.isScanning)
+            }
+
+            Divider()
+
+            Group {
+                Button {
+                    askToTrash(items)
+                } label: {
+                    Label("Move to Trash…", systemImage: "trash")
+                }
+                Button(role: .destructive) {
+                    confirmPermanentDeletion(of: items)
+                } label: {
+                    Label("Delete Immediately…", systemImage: "trash.slash")
+                }
+            }
+            .disabled(viewModel.isScanning || viewModel.isDeleting)
         }
-        .disabled(viewModel.isScanning || viewModel.isDeleting)
     }
 
     private func showContainingFolder(of usage: FolderUsage) {
         viewModel.showsLargestFiles = false
-        viewModel.scan(root: usage.url.deletingLastPathComponent(), appendHistory: true)
+        viewModel.scan(
+            root: usage.url.deletingLastPathComponent(),
+            appendHistory: true,
+            scrollingTo: usage.url.lastPathComponent
+        )
     }
 
     /// True when the empty list is Largest Files of a folder, not a fresh window.
@@ -878,13 +1056,20 @@ struct ContentView: View {
     /// Working out how much a large file shares with its copies can take a
     /// while, so it happens off the main thread. Moving to the Trash frees
     /// nothing by itself and doesn't need it.
-    private func confirmPermanentDeletion(of usage: FolderUsage) {
-        let url = usage.url
+    private func confirmPermanentDeletion(of items: [FolderUsage]) {
+        let sizes = items.map { ($0.url, $0.bytes) }
         Task {
-            let reclaimable = await Task.detached(priority: .userInitiated) {
-                DeletionSafety.reclaimableBytes(for: url)
+            let freed = await Task.detached(priority: .userInitiated) {
+                sizes.reduce(into: Int64(0)) { total, item in
+                    total += DeletionSafety.reclaimableBytes(for: item.0) ?? item.1
+                }
             }.value
-            pendingDeletion = PendingDeletion(usage: usage, permanently: true, reclaimableBytes: reclaimable)
+            let total = sizes.reduce(0) { $0 + $1.1 }
+            pendingDeletion = PendingDeletion(
+                items: items,
+                permanently: true,
+                reclaimableBytes: freed < total ? freed : nil
+            )
         }
     }
 
@@ -922,13 +1107,14 @@ struct ContentView: View {
 
     private func copyCurrentFolderPath() {
         guard let root = viewModel.scannedRoot else { return }
-        copyPath(of: root)
+        copyPaths(of: [root])
     }
 
-    private func copyPath(of url: URL) {
+    private func copyPaths(of urls: [URL]) {
         NSPasteboard.general.clearContents()
-        let didCopy = NSPasteboard.general.setString(url.path, forType: .string)
-        showCopyToast(didCopy ? "Path copied to clipboard" : "Unable to copy path")
+        let didCopy = NSPasteboard.general.setString(urls.map(\.path).joined(separator: "\n"), forType: .string)
+        let copied = urls.count == 1 ? "Path copied" : "\(urls.count) paths copied"
+        showCopyToast(didCopy ? "\(copied) to clipboard" : "Unable to copy")
     }
 
     private func showCopyToast(_ message: String) {
@@ -958,62 +1144,21 @@ struct ContentView: View {
         NSWorkspace.shared.open(url)
     }
     
+    @ViewBuilder
     private var totals: some View {
-        Group {
-            if let used = viewModel.usedCapacityBytes, let total = viewModel.totalCapacityBytes {
-                let percent = Double(used) / Double(max(total, 1))
-                let listedBytes = viewModel.selectionTotalBytes
-                let filesystemDifference = max(used - listedBytes, 0)
-                let filesystemFree = max(total - used, 0)
-                VStack(alignment: .leading, spacing: 4) {
-                    
-                    HStack {
-                        Text("Total allocated in listed items:")
-                            .font(.subheadline)
-                        Spacer()
-                        Text(bytesString(viewModel.selectionTotalBytes))
-                            .font(.headline.monospacedDigit())
-                    }
-                    
-                    Divider()
-                    
-                    let displayPath = viewModel.volumeRoot?.path ?? viewModel.scannedRoot?.path ?? "/"
-                    Text(viewModel.isVolumeRoot ? "Disk usage for \(displayPath)" : "Containing volume: \(displayPath)")
-                        .font(.caption)
-                        .foregroundColor(.secondary)
-                    HStack {
-                        Text("\(bytesString(used)) filesystem use / \(bytesString(total)) total")
-                        Spacer()
-                        Text("\(percentString(percent)) used")
-                            .monospacedDigit()
-                    }
-                    Text("\(bytesString(filesystemFree)) free to the filesystem")
-                        .font(.caption)
-                        .foregroundColor(.secondary)
-                    ProgressView(value: percent)
-                        .progressViewStyle(.linear)
-                    if viewModel.isVolumeRoot, filesystemDifference > 0 {
-                        Button {
-                            showUnaccountedHelp = true
-                        } label: {
-                            Text("Difference from listed items: \(bytesString(filesystemDifference))")
-                                .font(.footnote)
-                                .foregroundColor(.secondary)
-                                .underline()
-                        }
-                        .buttonStyle(.plain)
-                        .padding(.top, 4)
-                    }
-                    if viewModel.inaccessiblePathCount > 0 {
-                        Text("Some protected or unavailable folders could not be read (\(viewModel.inaccessiblePathCount)); listed sizes are a lower bound.")
-                            .font(.footnote)
-                            .foregroundColor(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
-                            .padding(.top, 2)
-                    }
-                }
-                .padding(.top, 8)
-            }
+        if let used = viewModel.usedCapacityBytes, let total = viewModel.totalCapacityBytes {
+            TotalsBar(
+                listedBytes: viewModel.selectionTotalBytes,
+                selectedCount: selectedItems.count,
+                selectedBytes: selectedItems.reduce(0) { $0 + $1.bytes },
+                usedBytes: used,
+                totalBytes: total,
+                volumePath: viewModel.volumeRoot?.path ?? viewModel.scannedRoot?.path ?? "/",
+                isVolumeRoot: viewModel.isVolumeRoot,
+                inaccessiblePathCount: viewModel.inaccessiblePathCount,
+                onExplainDifference: { showUnaccountedHelp = true }
+            )
+            .padding([.horizontal, .bottom], 16)
         }
     }
 }
@@ -1023,14 +1168,6 @@ private func bytesString(_ bytes: Int64) -> String {
     formatter.allowedUnits = [.useBytes, .useKB, .useMB, .useGB, .useTB]
     formatter.countStyle = .file
     return formatter.string(fromByteCount: bytes)
-}
-
-private func percentString(_ value: Double) -> String {
-    let formatter = NumberFormatter()
-    formatter.numberStyle = .percent
-    formatter.maximumFractionDigits = 1
-    formatter.minimumFractionDigits = 1
-    return formatter.string(from: NSNumber(value: value)) ?? ""
 }
 
 private struct CopyableCommand: View {

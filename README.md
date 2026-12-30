@@ -20,7 +20,9 @@
 
 ## Features
 - Scan entire disk, volume, Home, or specific folder, or drag a folder onto the window.
-- Drill into folders by clicking rows; “Back” to return.
+- Double-click a folder (or press Return or →) to open it; “Back” or ← to return.
+- Select several items at once; Space previews them and ⌘⌫ moves them to the Trash.
+- Sort by size, name or date, and filter by name.
 - Native navigation bar shows the current path and opens the current folder in Finder.
 - Scan once, then browse: subfolders and Back use the earlier results instead of rescanning.
 - Largest Files view lists the biggest files anywhere under the current folder.
@@ -28,6 +30,7 @@
 - Hard links and unmodified APFS clones are counted once in folder totals.
 - Warns before deleting folders that macOS or apps depend on.
 - Right-click an item to show it in Finder, copy its path, move it to the Trash, or delete it.
+- Menu bar commands for Open Folder (⌘O), Back (⌘[) and Rescan (⌘R).
 - Offers to rescan (⌘R) once about 100 MB has changed since a scan.
 - Shows when each file or folder was last modified; for folders, the latest change to anything inside.
 - Shows per-item totals plus overall disk used/total with unaccounted system/snapshot space.
@@ -40,7 +43,7 @@
 
 ### 2. Choose Where to Scan
 - Use the navigation bar’s Scan menu for Scan Entire Disk, Scan Home Folder, or Choose Folder….
-- Use Open in Finder to reveal the current directory, Refresh (⌘R) to rescan it, or Back to return to the previous level.
+- Use the ⋯ menu to sort, open the current directory in Finder or rescan it (⌘R), and Back to return to the previous level.
 
 ### 3. Explore Results
 - Click any folder row to drill down; sizes are sorted largest first.
