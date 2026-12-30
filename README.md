@@ -24,7 +24,7 @@
 - Native navigation bar shows the current path and opens the current folder in Finder.
 - Scan once, then browse: subfolders and Back use the earlier results instead of rescanning.
 - Largest Files view lists the biggest files anywhere under the current folder.
-- Shows progress while scanning.
+- Shows progress while scanning, with a percentage for whole disks and for folders scanned before.
 - Hard links and unmodified APFS clones are counted once in folder totals.
 - Warns before deleting folders that macOS or apps depend on.
 - Right-click an item to show it in Finder, copy its path, move it to the Trash, or delete it.

@@ -221,6 +221,11 @@ actor ScanIndex {
         }
     }
 
+    /// The size found by an earlier scan, if there was one.
+    func bytes(at key: String) -> Int64? {
+        node(at: key)?.bytes
+    }
+
     /// The largest files anywhere below a scanned folder. Nil if not scanned.
     func largestFiles(under url: URL, limit: Int = 200) -> [FolderUsage]? {
         guard let root = node(at: Self.key(for: url.path)) else { return nil }

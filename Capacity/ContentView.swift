@@ -83,7 +83,8 @@ final class DiskUsageViewModel: ObservableObject {
     @Published var isDeleting = false
     @Published var deletionError: String?
     @Published var progress = ScanProgress()
-    /// Estimated share of a whole-disk scan that is done. Nil for folders, whose size isn't known in advance.
+    /// Estimated share of the scan that is done. Nil when there is nothing to
+    /// measure against, such as the first scan of a folder.
     @Published var progressFraction: Double?
     /// Nil while loading.
     @Published var largestFiles: [FolderUsage]?
@@ -98,6 +99,8 @@ final class DiskUsageViewModel: ObservableObject {
     private let index = ScanIndex()
     private var watchers: [String: FolderWatcher] = [:]
     private var history: [URL] = []
+    /// Folder sizes from earlier scans, kept between launches to estimate progress.
+    private let scanSizesKey = "scanSizes"
 
     func scan(
         root: URL,
@@ -158,12 +161,23 @@ final class DiskUsageViewModel: ObservableObject {
             watch(key)
             let changeMarker = await index.changeMarker()
             let context = ScanContext()
-            let expected = await scanner.volumeUsage(for: root)
+            // A whole disk reports how much it uses. For a folder, the best
+            // guess is what the last scan of it found.
+            let volume = await scanner.volumeUsage(for: root)
+            let expectedBytes: Int64?
+            if let volume, volume.isVolumeRoot {
+                expectedBytes = volume.used
+            } else if let known = await index.bytes(at: key) {
+                expectedBytes = known
+            } else {
+                expectedBytes = (UserDefaults.standard.dictionary(forKey: scanSizesKey)?[key] as? NSNumber)?.int64Value
+            }
+            guard !Task.isCancelled else { return }
             let progressTask = Task {
                 while !Task.isCancelled, scanGeneration == generation {
                     progress = context.progress
-                    if let expected, expected.isVolumeRoot, expected.used > 0 {
-                        progressFraction = min(Double(progress.bytes) / Double(expected.used), 0.99)
+                    if let expectedBytes, expectedBytes > 0 {
+                        progressFraction = min(Double(progress.bytes) / Double(expectedBytes), 0.99)
                     }
                     try? await Task.sleep(for: .milliseconds(200))
                 }
@@ -174,6 +188,9 @@ final class DiskUsageViewModel: ObservableObject {
             progressTask.cancel()
             guard !Task.isCancelled else { return }
             await index.store(node, for: key, changeMarker: changeMarker)
+            var sizes = UserDefaults.standard.dictionary(forKey: scanSizesKey) ?? [:]
+            sizes[key] = NSNumber(value: node.bytes)
+            UserDefaults.standard.set(sizes, forKey: scanSizesKey)
             let report = await index.report(for: root) ?? FolderReport(
                 usages: [],
                 inaccessiblePathCount: node.inaccessiblePathCount,
@@ -662,8 +679,12 @@ struct ContentView: View {
                                         .foregroundColor(.secondary)
                                 } else {
                                     ProgressView()
-                                    Text("Scanning folders…")
-                                        .font(.subheadline)
+                                        .progressViewStyle(.linear)
+                                        .frame(width: 280)
+                                    Text(viewModel.progress.itemCount > 0
+                                        ? "Scanning, \(bytesString(viewModel.progress.bytes)) found so far"
+                                        : "Scanning folders…")
+                                        .font(.subheadline.monospacedDigit())
                                         .foregroundColor(.secondary)
                                 }
                             } else if viewModel.showsLargestFiles, viewModel.scannedRoot != nil {
