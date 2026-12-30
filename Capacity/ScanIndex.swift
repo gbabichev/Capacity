@@ -17,10 +17,20 @@ nonisolated final class DirectoryNode: @unchecked Sendable {
     var bytes: Int64 = 0
     var inaccessiblePathCount = 0
     var scannedAt = Date()
+    /// Space taken by the files directly inside this directory, counting every
+    /// copy. Compared with the disk later to see how much has changed.
+    var fileBytes: Int64 = 0
     /// Large files directly inside this directory.
     var largeFiles: [LargeFile] = []
     /// The latest modification date of this directory or anything inside it.
     var newest = Date.distantPast
+
+    /// Some apps stamp files with dates years ahead. Those would otherwise
+    /// become the date of every folder above them.
+    static func believable(_ date: Date?) -> Date {
+        guard let date, date.timeIntervalSinceNow < 86_400 else { return .distantPast }
+        return date
+    }
 }
 
 nonisolated struct FolderReport: Sendable {
@@ -30,13 +40,19 @@ nonisolated struct FolderReport: Sendable {
 }
 
 /// Remembers the results of earlier scans so browsing doesn't require rescanning,
-/// and tracks which directories have changed on disk since.
+/// and measures how far the disk has since moved away from them.
 actor ScanIndex {
     /// Independent scanned trees, keyed by the path that was scanned.
     private var trees: [String: DirectoryNode] = [:]
-    /// Changed directories, with the order in which the change was seen.
-    private var changes: [String: Int] = [:]
-    private var changeCount = 0
+    /// Directories reported as changed that haven't been measured yet.
+    private var changed: Set<String> = []
+    /// For measured directories, how many bytes differ from the scan.
+    private var drift: [String: Int64] = [:]
+    /// Bumped when the trees change, to discard measurements of the old ones.
+    private var revision = 0
+
+    /// New folders are measured only far enough to know they matter.
+    nonisolated static let significantBytes: Int64 = 100_000_000
 
     /// Maps the different spellings macOS uses for a path onto a single one.
     nonisolated static func key(for path: String) -> String {
@@ -54,24 +70,16 @@ actor ScanIndex {
         let dataVolumePath = "/System/Volumes/Data"
         for path in paths {
             let key = Self.key(for: path)
-            changeCount += 1
-            changes[key] = changeCount
+            changed.insert(key)
             if key.hasPrefix(dataVolumePath + "/") {
-                changes[Self.key(for: String(key.dropFirst(dataVolumePath.count)))] = changeCount
+                changed.insert(Self.key(for: String(key.dropFirst(dataVolumePath.count))))
             }
         }
     }
 
-    /// Call before scanning, and pass the result to `store`, so that changes
-    /// made while the scan is running are not forgotten.
-    func changeMarker() -> Int {
-        changeCount
-    }
-
-    func store(_ node: DirectoryNode, for key: String, changeMarker: Int) {
-        changes = changes.filter { path, order in
-            order > changeMarker || !Self.contains(key, path)
-        }
+    func store(_ node: DirectoryNode, for key: String) {
+        revision += 1
+        drift = drift.filter { !Self.contains(key, $0.key) }
 
         // Drop earlier, narrower scans that this one covers. Separate volumes
         // mounted below `key` are not part of the new tree and are kept.
@@ -113,6 +121,7 @@ actor ScanIndex {
     func remove(_ url: URL, bytes: Int64, movedTo destination: URL?) {
         let key = Self.key(for: url.path)
         let moved = node(at: key)
+        revision += 1
         let movedBytes = moved?.bytes ?? bytes
         let inaccessible = moved?.inaccessiblePathCount ?? 0
 
@@ -124,7 +133,12 @@ actor ScanIndex {
             }
         }
 
+        // Our own changes aren't reported by the watcher, so measure these again.
+        changed.insert((key as NSString).deletingLastPathComponent)
+        drift = drift.filter { !Self.contains(key, $0.key) }
+
         guard let destination else { return }
+        changed.insert((Self.key(for: destination.path) as NSString).deletingLastPathComponent)
         let destinationKey = Self.key(for: destination.path)
         for (treeKey, tree) in trees where treeKey != destinationKey && Self.contains(treeKey, destinationKey) {
             adjust(tree, treeKey: treeKey, item: destinationKey, to: moved, bytes: movedBytes, inaccessible: inaccessible)
@@ -149,6 +163,10 @@ actor ScanIndex {
             ancestors.append(next)
         }
         let parent = ancestors[ancestors.count - 1]
+        let isFile = node == nil && parent.children[name] == nil
+        if isFile {
+            parent.fileBytes = max(parent.fileBytes + bytes, 0)
+        }
         parent.children[name] = node
         parent.largeFiles.removeAll { $0.name == name }
         if node == nil, bytes >= LargeFile.minimumBytes {
@@ -202,7 +220,10 @@ actor ScanIndex {
                 if bytes > 0 {
                     var modified = values.contentModificationDate
                     if isDirectory, let newest = node.children[child.lastPathComponent]?.newest {
-                        modified = max(newest, modified ?? .distantPast)
+                        let latest = max(newest, DirectoryNode.believable(modified))
+                        if latest > .distantPast {
+                            modified = latest
+                        }
                     }
                     usages.append(FolderUsage(
                         url: child,
@@ -271,10 +292,127 @@ actor ScanIndex {
         return files.sorted { $0.bytes > $1.bytes }
     }
 
-    func hasChanges(under url: URL) -> Bool {
+    /// Roughly how many bytes under a folder differ from what the scan found.
+    func changedBytes(under url: URL) async -> Int64 {
+        await measureChanges()
         let key = Self.key(for: url.path)
-        // Changes in places the scan skipped, such as other volumes, don't count.
-        return changes.keys.contains { Self.contains(key, $0) && node(at: $0) != nil }
+        return drift.reduce(into: 0) { total, entry in
+            if Self.contains(key, entry.key) {
+                total += entry.value
+            }
+        }
+    }
+
+    /// What the scan recorded about one directory, copied so that the disk can
+    /// be read without holding up everything else that uses the index.
+    private struct Recorded: Sendable {
+        let path: String
+        let fileBytes: Int64
+        let folders: [String: Int64]
+    }
+
+    private func measureChanges() async {
+        var paths: Set<String> = []
+        for var path in changed {
+            // Something inside a folder created since the scan counts against
+            // the closest folder the scan knows about.
+            while node(at: path) == nil, path != "/" {
+                path = (path as NSString).deletingLastPathComponent
+            }
+            paths.insert(path)
+        }
+        changed.removeAll()
+
+        let recorded = paths.compactMap { path in
+            node(at: path).map {
+                Recorded(path: path, fileBytes: $0.fileBytes, folders: $0.children.mapValues(\.bytes))
+            }
+        }
+        guard !recorded.isEmpty else { return }
+
+        let measuredRevision = revision
+        let results = await Task.detached(priority: .utility) {
+            recorded.map { entry in
+                (entry.path, autoreleasepool { Self.difference(from: entry) })
+            }
+        }.value
+
+        guard revision == measuredRevision else {
+            changed.formUnion(recorded.map(\.path))
+            return
+        }
+        for (path, difference) in results {
+            drift[path] = difference == 0 ? nil : difference
+        }
+    }
+
+    nonisolated private static func difference(from recorded: Recorded) -> Int64 {
+        let path = recorded.path
+        let resourceKeys: Set<URLResourceKey> = [
+            .isRegularFileKey,
+            .isDirectoryKey,
+            .isSymbolicLinkKey,
+            .totalFileAllocatedSizeKey,
+            .volumeUUIDStringKey
+        ]
+        let url = URL(fileURLWithPath: path, isDirectory: true)
+        // A folder that's gone or unreadable is accounted for by its parent.
+        guard let children = try? FileManager.default.contentsOfDirectory(
+            at: url,
+            includingPropertiesForKeys: Array(resourceKeys),
+            options: []
+        ) else { return 0 }
+        let volume = try? url.resourceValues(forKeys: [.volumeUUIDStringKey]).volumeUUIDString
+        // Paths the scanner leaves out on purpose.
+        let skipped: Set<String> = ["/System/Volumes/Data", "/.vol", "/.nofollow", "/.resolve"]
+
+        var fileBytes: Int64 = 0
+        var newFolderBytes: Int64 = 0
+        var folders: Set<String> = []
+        for child in children {
+            guard
+                let values = try? child.resourceValues(forKeys: resourceKeys),
+                values.isSymbolicLink != true
+            else { continue }
+            let name = child.lastPathComponent
+            if values.isRegularFile == true {
+                fileBytes += Int64(values.totalFileAllocatedSize ?? 0)
+            } else if values.isDirectory == true {
+                folders.insert(name)
+                if recorded.folders[name] == nil,
+                   values.volumeUUIDString == volume,
+                   !skipped.contains((path as NSString).appendingPathComponent(name)) {
+                    newFolderBytes += size(of: child, upTo: significantBytes)
+                }
+            }
+        }
+        let removedBytes = recorded.folders.reduce(into: Int64(0)) { total, folder in
+            if !folders.contains(folder.key) {
+                total += folder.value
+            }
+        }
+        // A renamed folder is both new and removed, which cancels out.
+        return abs(fileBytes - recorded.fileBytes + newFolderBytes - removedBytes)
+    }
+
+    nonisolated private static func size(of folder: URL, upTo limit: Int64) -> Int64 {
+        let resourceKeys: Set<URLResourceKey> = [.isRegularFileKey, .totalFileAllocatedSizeKey]
+        guard let enumerator = FileManager.default.enumerator(
+            at: folder,
+            includingPropertiesForKeys: Array(resourceKeys)
+        ) else { return 0 }
+
+        var bytes: Int64 = 0
+        var items = 0
+        for case let url as URL in enumerator {
+            let values = try? url.resourceValues(forKeys: resourceKeys)
+            if values?.isRegularFile == true {
+                bytes += Int64(values?.totalFileAllocatedSize ?? 0)
+            }
+            items += 1
+            if bytes >= limit || items >= 20_000 { break }
+        }
+        return bytes
     }
 
     private func node(at key: String) -> DirectoryNode? {

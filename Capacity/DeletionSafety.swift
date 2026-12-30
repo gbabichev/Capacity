@@ -51,6 +51,28 @@ nonisolated enum DeletionSafety {
         return nil
     }
 
+    /// File types that are really folders whose contents belong together. macOS
+    /// only reports some of these while the app that owns them is installed.
+    private static let bundleExtensions: Set<String> = [
+        "app", "bundle", "framework", "photoslibrary", "musiclibrary", "tvlibrary",
+        "fcpbundle", "imovielibrary", "logicx", "sparsebundle",
+        "pvm", "macvm", "hdd", "vmwarevm", "utm"
+    ]
+
+    /// Returns a warning if `url` is part of something like a virtual machine,
+    /// photo library or app, naming the outermost one.
+    static func bundleWarning(for url: URL) -> String? {
+        var folder = URL(fileURLWithPath: "/", isDirectory: true)
+        for component in url.standardizedFileURL.pathComponents.dropFirst().dropLast() {
+            folder.appendPathComponent(component, isDirectory: true)
+            if bundleExtensions.contains(folder.pathExtension.lowercased())
+                || (try? folder.resourceValues(forKeys: [.isPackageKey]))?.isPackage == true {
+                return "This is inside “\(component)”. Removing part of it can damage the whole thing."
+            }
+        }
+        return nil
+    }
+
     /// For a file that shares storage with copies of it, the number of bytes
     /// deleting it would actually free. Nil if the file doesn't share storage.
     static func reclaimableBytes(for url: URL) -> Int64? {

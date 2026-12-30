@@ -4,7 +4,7 @@ import Combine
 import DiskArbitration
 
 struct FolderUsage: Identifiable, Sendable {
-    let id = UUID()
+    var id: String { url.path }
     let url: URL
     let bytes: Int64
     let isDirectory: Bool
@@ -48,6 +48,8 @@ private struct TopLevelScanResult: Sendable {
     let inaccessiblePathCount: Int
     var modified: Date?
     var largeFile: LargeFile?
+    /// Set for files: their full size, even if counted elsewhere.
+    var fileBytes: Int64 = 0
 }
 
 private actor ScanWorkQueue {
@@ -78,8 +80,8 @@ final class DiskUsageViewModel: ObservableObject {
     @Published var inaccessiblePathCount = 0
     @Published var canGoBack = false
     @Published var selectionTotalBytes: Int64 = 0
-    /// True when the displayed folder has changed on disk since it was scanned.
-    @Published var hasChanges = false
+    /// Set when the displayed folder's size has moved noticeably since the scan.
+    @Published var changedBytes: Int64?
     @Published var isDeleting = false
     @Published var deletionError: String?
     @Published var progress = ScanProgress()
@@ -98,7 +100,14 @@ final class DiskUsageViewModel: ObservableObject {
     private let scanner = DiskScanner()
     private let index = ScanIndex()
     private var watchers: [String: FolderWatcher] = [:]
-    private var history: [URL] = []
+    /// Folders to go back to, each with the name of the item opened from it.
+    private var history: [(root: URL, opened: String)] = []
+    private var pendingScrollName: String?
+    /// The folder whose items are on screen, which lags `scannedRoot` while loading.
+    @Published var displayedRoot: URL?
+    /// The item to scroll to when that folder appears.
+    @Published var scrollName: String?
+    private var isCheckingChanges = false
     /// Folder sizes from earlier scans, kept between launches to estimate progress.
     private let scanSizesKey = "scanSizes"
 
@@ -106,7 +115,8 @@ final class DiskUsageViewModel: ObservableObject {
         root: URL,
         appendHistory: Bool = false,
         preserveHistory: Bool = false,
-        forceRefresh: Bool = false
+        forceRefresh: Bool = false,
+        scrollingTo scrollName: String? = nil
     ) {
         scanTask?.cancel()
         scanTask = nil
@@ -120,26 +130,26 @@ final class DiskUsageViewModel: ObservableObject {
         let previousRoot = scannedRoot
         if appendHistory {
             if let previousRoot, previousRoot != root {
-                history.append(previousRoot)
+                history.append((previousRoot, root.lastPathComponent))
             }
         } else if !preserveHistory {
             history.removeAll()
         }
 
+        pendingScrollName = scrollName
         scannedRoot = root
         canGoBack = !history.isEmpty
         isScanning = false
-        hasChanges = false
+        changedBytes = nil
         largestFiles = nil
 
         scanTask = Task {
             if !forceRefresh, let report = await index.report(for: root) {
                 let volumeInfo = await scanner.volumeUsage(for: root)
-                let changed = await index.hasChanges(under: root)
                 guard !Task.isCancelled else { return }
                 let time = report.scannedAt.formatted(date: .omitted, time: .shortened)
                 apply(report, volumeInfo: volumeInfo, status: "Showing results scanned at \(time).")
-                hasChanges = changed
+                await updateChangedBytes()
                 return
             }
             guard !Task.isCancelled else { return }
@@ -159,7 +169,6 @@ final class DiskUsageViewModel: ObservableObject {
             // Start watching first so changes made during the scan are noticed.
             let key = ScanIndex.key(for: root.path)
             watch(key)
-            let changeMarker = await index.changeMarker()
             let context = ScanContext()
             // A whole disk reports how much it uses. For a folder, the best
             // guess is what the last scan of it found.
@@ -187,7 +196,7 @@ final class DiskUsageViewModel: ObservableObject {
             let node = await scanner.computeUsage(at: root, context: context)
             progressTask.cancel()
             guard !Task.isCancelled else { return }
-            await index.store(node, for: key, changeMarker: changeMarker)
+            await index.store(node, for: key)
             var sizes = UserDefaults.standard.dictionary(forKey: scanSizesKey) ?? [:]
             sizes[key] = NSNumber(value: node.bytes)
             UserDefaults.standard.set(sizes, forKey: scanSizesKey)
@@ -197,7 +206,6 @@ final class DiskUsageViewModel: ObservableObject {
                 scannedAt: node.scannedAt
             )
             let volumeInfo = await scanner.volumeUsage(for: root)
-            let changed = await index.hasChanges(under: root)
             guard !Task.isCancelled else { return }
 
             scanDisplayTask?.cancel()
@@ -212,7 +220,7 @@ final class DiskUsageViewModel: ObservableObject {
                 status = "Scan complete."
             }
             apply(report, volumeInfo: volumeInfo, status: status)
-            hasChanges = changed
+            await updateChangedBytes()
         }
     }
 
@@ -227,10 +235,19 @@ final class DiskUsageViewModel: ObservableObject {
 
     private func filesChanged(_ paths: [String]) async {
         await index.markChanged(paths)
-        guard !isScanning, !hasChanges, let root = scannedRoot else { return }
-        let changed = await index.hasChanges(under: root)
-        guard changed, !isScanning, scannedRoot == root else { return }
-        hasChanges = true
+        // Busy folders report constantly, so measure a batch every few seconds.
+        guard !isCheckingChanges else { return }
+        isCheckingChanges = true
+        try? await Task.sleep(for: .seconds(5))
+        isCheckingChanges = false
+        await updateChangedBytes()
+    }
+
+    private func updateChangedBytes() async {
+        guard !isScanning, let root = scannedRoot else { return }
+        let bytes = await index.changedBytes(under: root)
+        guard !isScanning, scannedRoot == root else { return }
+        changedBytes = bytes >= ScanIndex.significantBytes ? bytes : nil
     }
 
     /// Moves an item to the Trash, or removes it for good if `permanently` is set.
@@ -270,10 +287,9 @@ final class DiskUsageViewModel: ObservableObject {
     private func reloadAfterDeletion(status: String) async {
         guard !isScanning, let root = scannedRoot, let report = await index.report(for: root) else { return }
         let volumeInfo = await scanner.volumeUsage(for: root)
-        let changed = await index.hasChanges(under: root)
         guard !isScanning, scannedRoot == root else { return }
         apply(report, volumeInfo: volumeInfo, status: status)
-        hasChanges = changed
+        await updateChangedBytes()
     }
 
     func cancelScan() {
@@ -290,11 +306,12 @@ final class DiskUsageViewModel: ObservableObject {
 
     func goBack() {
         guard let previous = history.popLast() else { return }
-        scan(root: previous, appendHistory: false, preserveHistory: true)
+        scan(root: previous.root, preserveHistory: true, scrollingTo: previous.opened)
     }
 
     private func clearDisplayedReport() {
         folderUsage = []
+        displayedRoot = nil
         usedCapacityBytes = nil
         totalCapacityBytes = nil
         volumeRoot = nil
@@ -309,6 +326,10 @@ final class DiskUsageViewModel: ObservableObject {
         volumeInfo: (used: Int64, total: Int64, volume: URL, isVolumeRoot: Bool)?,
         status: String
     ) {
+        if displayedRoot != scannedRoot {
+            scrollName = pendingScrollName
+            displayedRoot = scannedRoot
+        }
         folderUsage = report.usages
         usedCapacityBytes = volumeInfo?.used
         totalCapacityBytes = volumeInfo?.total
@@ -323,7 +344,8 @@ final class DiskUsageViewModel: ObservableObject {
     }
 
     private func loadLargestFiles() {
-        guard showsLargestFiles, !isScanning, let root = scannedRoot else { return }
+        // Loaded even while hidden, so switching to it is immediate.
+        guard !isScanning, let root = scannedRoot else { return }
         Task {
             let files = await index.largestFiles(under: root)
             guard scannedRoot == root, !isScanning else { return }
@@ -338,11 +360,11 @@ private struct PendingDeletion {
     let warning: String?
     let reclaimableBytes: Int64?
 
-    init(usage: FolderUsage, permanently: Bool) {
+    init(usage: FolderUsage, permanently: Bool, reclaimableBytes: Int64? = nil) {
         self.usage = usage
         self.permanently = permanently
-        warning = DeletionSafety.warning(for: usage.url)
-        reclaimableBytes = DeletionSafety.reclaimableBytes(for: usage.url)
+        warning = DeletionSafety.warning(for: usage.url) ?? DeletionSafety.bundleWarning(for: usage.url)
+        self.reclaimableBytes = reclaimableBytes
     }
 }
 
@@ -650,8 +672,8 @@ struct ContentView: View {
 
             Spacer()
 
-            if viewModel.hasChanges, !viewModel.isScanning {
-                Label("Files have changed since the scan", systemImage: "exclamationmark.arrow.circlepath")
+            if let changed = viewModel.changedBytes, !viewModel.isScanning {
+                Label("About \(bytesString(changed)) changed since the scan", systemImage: "exclamationmark.arrow.circlepath")
                     .lineLimit(1)
                 Button("Rescan") {
                     refreshCurrentFolder()
@@ -688,7 +710,7 @@ struct ContentView: View {
                         style: .init(lineWidth: isDropTargeted && canAcceptDrop ? 3 : 1, dash: [6, 8])
                     )
                     // Only outlined while a folder can be dropped on it.
-                    .opacity(canAcceptDrop ? 1 : 0)
+                    .opacity(canAcceptDrop && !isListingFiles ? 1 : 0)
                     .overlay(
                         VStack(spacing: 8) {
                             if viewModel.isScanning {
@@ -731,6 +753,7 @@ struct ContentView: View {
                     .frame(maxWidth: .infinity, minHeight: 260)
                     .padding(16)
             } else {
+                ScrollViewReader { proxy in
                 List {
                     ForEach(Array(displayedItems.enumerated()), id: \.element.id) { index, usage in
                         HStack {
@@ -786,6 +809,20 @@ struct ContentView: View {
                     }
                 }
                 .listStyle(.inset)
+                .onAppear {
+                    guard
+                        !viewModel.showsLargestFiles,
+                        let name = viewModel.scrollName,
+                        let item = displayedItems.first(where: { $0.url.lastPathComponent == name })
+                    else { return }
+                    // The rows have to be laid out before they can be scrolled to.
+                    DispatchQueue.main.async {
+                        proxy.scrollTo(item.id, anchor: .center)
+                    }
+                }
+                }
+                // A new folder gets a new list, so it starts at the top.
+                .id(viewModel.displayedRoot)
             }
         }
     }
@@ -820,7 +857,7 @@ struct ContentView: View {
                 Label("Move to Trash…", systemImage: "trash")
             }
             Button(role: .destructive) {
-                pendingDeletion = PendingDeletion(usage: usage, permanently: true)
+                confirmPermanentDeletion(of: usage)
             } label: {
                 Label("Delete Immediately…", systemImage: "trash.slash")
             }
@@ -831,6 +868,24 @@ struct ContentView: View {
     private func showContainingFolder(of usage: FolderUsage) {
         viewModel.showsLargestFiles = false
         viewModel.scan(root: usage.url.deletingLastPathComponent(), appendHistory: true)
+    }
+
+    /// True when the empty list is Largest Files of a folder, not a fresh window.
+    private var isListingFiles: Bool {
+        viewModel.showsLargestFiles && viewModel.scannedRoot != nil
+    }
+
+    /// Working out how much a large file shares with its copies can take a
+    /// while, so it happens off the main thread. Moving to the Trash frees
+    /// nothing by itself and doesn't need it.
+    private func confirmPermanentDeletion(of usage: FolderUsage) {
+        let url = usage.url
+        Task {
+            let reclaimable = await Task.detached(priority: .userInitiated) {
+                DeletionSafety.reclaimableBytes(for: url)
+            }.value
+            pendingDeletion = PendingDeletion(usage: usage, permanently: true, reclaimableBytes: reclaimable)
+        }
     }
 
     private var canAcceptDrop: Bool {
@@ -1153,9 +1208,10 @@ actor DiskScanner {
         for result in workerResults {
             rootNode.newest = max(
                 rootNode.newest,
-                result.node?.newest ?? result.modified ?? .distantPast
+                result.node?.newest ?? DirectoryNode.believable(result.modified)
             )
             rootNode.bytes += result.bytes
+            rootNode.fileBytes += result.fileBytes
             rootNode.inaccessiblePathCount += result.inaccessiblePathCount
             if let node = result.node {
                 rootNode.children[result.name] = node
@@ -1201,7 +1257,8 @@ actor DiskScanner {
                 bytes: counted,
                 inaccessiblePathCount: 0,
                 modified: values.contentModificationDate,
-                largeFile: allocated >= LargeFile.minimumBytes ? LargeFile(name: name, bytes: allocated) : nil
+                largeFile: allocated >= LargeFile.minimumBytes ? LargeFile(name: name, bytes: allocated) : nil,
+                fileBytes: allocated
             )
         }
         guard values.isDirectory == true else { return nil }
@@ -1255,7 +1312,7 @@ actor DiskScanner {
     ) -> DirectoryNode {
         let directory = DirectoryNode()
         let ownDate = try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
-        directory.newest = ownDate ?? .distantPast
+        directory.newest = DirectoryNode.believable(ownDate)
         guard let enumerator = fileManager.enumerator(
             at: url,
             includingPropertiesForKeys: Array(resourceKeys),
@@ -1347,14 +1404,15 @@ actor DiskScanner {
                 }
                 if v.isDirectory == true {
                     let child = DirectoryNode()
-                    child.newest = v.contentModificationDate ?? .distantPast
+                    child.newest = DirectoryNode.believable(v.contentModificationDate)
                     parent.children[fileURL.lastPathComponent] = child
                     stack.append(child)
                 } else if v.isRegularFile == true {
-                    parent.newest = max(parent.newest, v.contentModificationDate ?? .distantPast)
+                    parent.newest = max(parent.newest, DirectoryNode.believable(v.contentModificationDate))
                     let allocated = Int64(v.totalFileAllocatedSize ?? v.fileAllocatedSize ?? 0)
                     let counted = context.countedBytes(allocated, values: v)
                     parent.bytes += counted
+                    parent.fileBytes += allocated
                     countedBytes += counted
                     if allocated >= LargeFile.minimumBytes {
                         parent.largeFiles.append(LargeFile(name: fileURL.lastPathComponent, bytes: allocated))
