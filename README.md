@@ -22,7 +22,8 @@
 - Scan entire disk, volume, Home, or specific folder.
 - Drill into folders by clicking rows; “Back” to return.
 - Native navigation bar shows the current path and opens the current folder in Finder.
-- Refresh current folder to see changes.
+- Scan once, then browse: subfolders and Back use the earlier results instead of rescanning.
+- Notices when files change after a scan and offers to rescan (⌘R).
 - Shows per-item totals plus overall disk used/total with unaccounted system/snapshot space.
 - Hidden folders/packages included (e.g., Photos Library).
 
@@ -33,7 +34,7 @@
 
 ### 2. Choose Where to Scan
 - Use the navigation bar’s Scan menu for Scan Entire Disk, Scan Home Folder, or Choose Folder….
-- Use Open in Finder to reveal the current directory, Refresh to rescan it, or Back to return to the previous level.
+- Use Open in Finder to reveal the current directory, Refresh (⌘R) to rescan it, or Back to return to the previous level.
 
 ### 3. Explore Results
 - Click any folder row to drill down; sizes are sorted largest first.

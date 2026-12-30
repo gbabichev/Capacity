@@ -17,13 +17,10 @@ private struct ScanVolume: Identifiable {
     var id: URL { url }
 }
 
-struct DiskScanResult: Sendable {
-    let usages: [FolderUsage]
-    let inaccessiblePathCount: Int
-}
-
 private struct TopLevelScanResult: Sendable {
-    let usage: FolderUsage?
+    let name: String
+    let node: DirectoryNode?
+    let bytes: Int64
     let inaccessiblePathCount: Int
 }
 
@@ -44,15 +41,6 @@ private actor ScanWorkQueue {
 
 @MainActor
 final class DiskUsageViewModel: ObservableObject {
-    private struct ScanSnapshot {
-        let folderUsage: [FolderUsage]
-        let usedCapacityBytes: Int64?
-        let totalCapacityBytes: Int64?
-        let volumeRoot: URL?
-        let isVolumeRoot: Bool
-        let inaccessiblePathCount: Int
-    }
-
     @Published var folderUsage: [FolderUsage] = []
     @Published var isScanning = false
     @Published var statusText = "Pick a folder to see where the space goes."
@@ -64,15 +52,16 @@ final class DiskUsageViewModel: ObservableObject {
     @Published var inaccessiblePathCount = 0
     @Published var canGoBack = false
     @Published var selectionTotalBytes: Int64 = 0
+    /// True when the displayed folder has changed on disk since it was scanned.
+    @Published var hasChanges = false
 
     private var scanTask: Task<Void, Never>?
     private var scanDisplayTask: Task<Void, Never>?
     private var scanGeneration = 0
     private let scanner = DiskScanner()
+    private let index = ScanIndex()
+    private var watchers: [String: FolderWatcher] = [:]
     private var history: [URL] = []
-    private var scanCache: [URL: ScanSnapshot] = [:]
-    private var scanCacheOrder: [URL] = []
-    private let maxCachedSnapshots = 24
 
     func scan(
         root: URL,
@@ -90,62 +79,90 @@ final class DiskUsageViewModel: ObservableObject {
         let root = root.standardizedFileURL
 
         let previousRoot = scannedRoot
-        if appendHistory, let previousRoot, previousRoot != root {
-            history.append(previousRoot)
+        if appendHistory {
+            if let previousRoot, previousRoot != root {
+                history.append(previousRoot)
+            }
         } else if !preserveHistory {
             history.removeAll()
         }
 
         scannedRoot = root
         canGoBack = !history.isEmpty
-
-        if !forceRefresh, let cachedSnapshot = scanCache[root] {
-            markCachedSnapshotAsRecentlyUsed(root)
-            apply(cachedSnapshot, status: "Loaded from memory.")
-            return
-        }
-
-        isScanning = true
-        statusText = "Scanning \(root.path)..."
-
-        // Keep the current report visible briefly so fast scans replace it
-        // without flashing the empty-state view.
-        scanDisplayTask = Task { [weak self] in
-            try? await Task.sleep(nanoseconds: 150_000_000)
-            guard !Task.isCancelled, let self else { return }
-            guard self.scanGeneration == generation, self.isScanning else { return }
-            self.clearDisplayedReport()
-        }
+        isScanning = false
+        hasChanges = false
 
         scanTask = Task {
-            let scanResult = await scanner.computeUsage(at: root)
+            if !forceRefresh, let report = await index.report(for: root) {
+                let volumeInfo = await scanner.volumeUsage(for: root)
+                let changed = await index.hasChanges(under: root)
+                guard !Task.isCancelled else { return }
+                let time = report.scannedAt.formatted(date: .omitted, time: .shortened)
+                apply(report, volumeInfo: volumeInfo, status: "Showing results scanned at \(time).")
+                hasChanges = changed
+                return
+            }
+            guard !Task.isCancelled else { return }
+
+            isScanning = true
+            statusText = "Scanning \(root.path)..."
+
+            // Keep the current report visible briefly so fast scans replace it
+            // without flashing the empty-state view.
+            scanDisplayTask = Task {
+                try? await Task.sleep(nanoseconds: 150_000_000)
+                guard !Task.isCancelled else { return }
+                guard self.scanGeneration == generation, self.isScanning else { return }
+                self.clearDisplayedReport()
+            }
+
+            // Start watching first so changes made during the scan are noticed.
+            let key = ScanIndex.key(for: root.path)
+            watch(key)
+            let changeMarker = await index.changeMarker()
+            let node = await scanner.computeUsage(at: root)
+            guard !Task.isCancelled else { return }
+            await index.store(node, for: key, changeMarker: changeMarker)
+            let report = await index.report(for: root) ?? FolderReport(
+                usages: [],
+                inaccessiblePathCount: node.inaccessiblePathCount,
+                scannedAt: node.scannedAt
+            )
             let volumeInfo = await scanner.volumeUsage(for: root)
+            let changed = await index.hasChanges(under: root)
             guard !Task.isCancelled else { return }
 
             scanDisplayTask?.cancel()
             scanDisplayTask = nil
 
-            let snapshot = ScanSnapshot(
-                folderUsage: scanResult.usages
-                .filter { $0.bytes > 0 }
-                .sorted { $0.bytes > $1.bytes },
-                usedCapacityBytes: volumeInfo?.used,
-                totalCapacityBytes: volumeInfo?.total,
-                volumeRoot: volumeInfo?.volume,
-                isVolumeRoot: volumeInfo?.isVolumeRoot ?? false,
-                inaccessiblePathCount: scanResult.inaccessiblePathCount
-            )
-            cache(snapshot, for: root)
             let status: String
-            if snapshot.folderUsage.isEmpty {
+            if report.usages.isEmpty {
                 status = "Nothing to show here."
-            } else if snapshot.inaccessiblePathCount > 0 {
+            } else if report.inaccessiblePathCount > 0 {
                 status = "Scan complete; some protected items were skipped."
             } else {
                 status = "Scan complete."
             }
-            apply(snapshot, status: status)
+            apply(report, volumeInfo: volumeInfo, status: status)
+            hasChanges = changed
         }
+    }
+
+    private func watch(_ key: String) {
+        guard watchers[key] == nil else { return }
+        watchers[key] = FolderWatcher(path: key) { [weak self] paths in
+            Task { @MainActor in
+                await self?.filesChanged(paths)
+            }
+        }
+    }
+
+    private func filesChanged(_ paths: [String]) async {
+        await index.markChanged(paths)
+        guard !isScanning, !hasChanges, let root = scannedRoot else { return }
+        let changed = await index.hasChanges(under: root)
+        guard changed, !isScanning, scannedRoot == root else { return }
+        hasChanges = true
     }
 
     func cancelScan() {
@@ -175,32 +192,21 @@ final class DiskUsageViewModel: ObservableObject {
         selectionTotalBytes = 0
     }
 
-    private func apply(_ snapshot: ScanSnapshot, status: String) {
-        folderUsage = snapshot.folderUsage
-        usedCapacityBytes = snapshot.usedCapacityBytes
-        totalCapacityBytes = snapshot.totalCapacityBytes
-        volumeRoot = snapshot.volumeRoot
-        isVolumeRoot = snapshot.isVolumeRoot
-        inaccessiblePathCount = snapshot.inaccessiblePathCount
-        selectionTotalBytes = snapshot.folderUsage.reduce(into: Int64(0)) { $0 += $1.bytes }
+    private func apply(
+        _ report: FolderReport,
+        volumeInfo: (used: Int64, total: Int64, volume: URL, isVolumeRoot: Bool)?,
+        status: String
+    ) {
+        folderUsage = report.usages
+        usedCapacityBytes = volumeInfo?.used
+        totalCapacityBytes = volumeInfo?.total
+        volumeRoot = volumeInfo?.volume
+        isVolumeRoot = volumeInfo?.isVolumeRoot ?? false
+        inaccessiblePathCount = report.inaccessiblePathCount
+        selectionTotalBytes = report.usages.reduce(into: Int64(0)) { $0 += $1.bytes }
         isScanning = false
         statusText = status
         canGoBack = !history.isEmpty
-    }
-
-    private func cache(_ snapshot: ScanSnapshot, for root: URL) {
-        scanCache[root] = snapshot
-        markCachedSnapshotAsRecentlyUsed(root)
-
-        while scanCacheOrder.count > maxCachedSnapshots {
-            let leastRecentlyUsed = scanCacheOrder.removeFirst()
-            scanCache.removeValue(forKey: leastRecentlyUsed)
-        }
-    }
-
-    private func markCachedSnapshotAsRecentlyUsed(_ root: URL) {
-        scanCacheOrder.removeAll { $0 == root }
-        scanCacheOrder.append(root)
     }
 }
 
@@ -313,7 +319,8 @@ struct ContentView: View {
                     } label: {
                         Image(systemName: "arrow.clockwise")
                     }
-                    .help("Refresh current folder")
+                    .help("Rescan current folder")
+                    .keyboardShortcut("r")
                     .disabled(viewModel.scannedRoot == nil || viewModel.isScanning)
 
                     if viewModel.isScanning {
@@ -406,6 +413,15 @@ struct ContentView: View {
                 .truncationMode(.tail)
 
             Spacer()
+
+            if viewModel.hasChanges, !viewModel.isScanning {
+                Label("Files have changed since the scan", systemImage: "exclamationmark.arrow.circlepath")
+                    .lineLimit(1)
+                Button("Rescan") {
+                    refreshCurrentFolder()
+                }
+                .controlSize(.small)
+            }
         }
         .font(.caption)
         .foregroundColor(.secondary)
@@ -727,8 +743,9 @@ actor DiskScanner {
         .volumeUUIDStringKey
     ]
 
-    func computeUsage(at root: URL) async -> DiskScanResult {
+    func computeUsage(at root: URL) async -> DirectoryNode {
         let fm = FileManager.default
+        let rootNode = DirectoryNode()
         let rootVolumeUUID = try? root.resourceValues(forKeys: [.volumeUUIDStringKey]).volumeUUIDString
         guard let children = try? fm.contentsOfDirectory(
             at: root,
@@ -736,7 +753,8 @@ actor DiskScanner {
             options: []
         ) else {
             Self.debugLog("Failed to list children of \(root.path)")
-            return DiskScanResult(usages: [], inaccessiblePathCount: 1)
+            rootNode.inaccessiblePathCount = 1
+            return rootNode
         }
 
         let resourceKeys = self.resourceKeys
@@ -774,15 +792,14 @@ actor DiskScanner {
             return results
         }
 
-        var usages: [FolderUsage] = []
-        var inaccessiblePathCount = 0
         for result in workerResults {
-            inaccessiblePathCount += result.inaccessiblePathCount
-            if let usage = result.usage {
-                usages.append(usage)
+            rootNode.bytes += result.bytes
+            rootNode.inaccessiblePathCount += result.inaccessiblePathCount
+            if let node = result.node {
+                rootNode.children[result.name] = node
             }
         }
-        return DiskScanResult(usages: usages, inaccessiblePathCount: inaccessiblePathCount)
+        return rootNode
     }
 
     nonisolated private static func scanTopLevelChild(
@@ -796,42 +813,47 @@ actor DiskScanner {
             Self.debugLog("Skipping synthetic root entry: \(child.path)")
             return nil
         }
+        let name = child.lastPathComponent
+        func unreadable(_ node: DirectoryNode?) -> TopLevelScanResult {
+            node?.inaccessiblePathCount = 1
+            return TopLevelScanResult(name: name, node: node, bytes: 0, inaccessiblePathCount: 1)
+        }
         guard let values = try? child.resourceValues(forKeys: resourceKeys) else {
             Self.debugLog("Could not read resource values for \(child.path)")
-            return TopLevelScanResult(usage: nil, inaccessiblePathCount: 1)
+            return unreadable(nil)
         }
         if values.isSymbolicLink == true {
             return nil
         }
-        if values.isDirectory == true, values.isReadable == false {
+        if values.isRegularFile == true {
+            return TopLevelScanResult(
+                name: name,
+                node: nil,
+                bytes: Int64(values.totalFileAllocatedSize ?? values.fileAllocatedSize ?? 0),
+                inaccessiblePathCount: 0
+            )
+        }
+        guard values.isDirectory == true else { return nil }
+        if values.isReadable == false {
             Self.debugLog("Could not read directory \(child.path)")
-            return TopLevelScanResult(usage: nil, inaccessiblePathCount: 1)
+            return unreadable(DirectoryNode())
         }
 
-        let sizeResult = Self.folderSize(
+        let node = Self.scanDirectory(
             at: child,
             rootVolumeUUID: rootVolumeUUID,
             scanRoot: root,
             fileManager: fileManager,
             resourceKeys: resourceKeys
         )
-        if sizeResult.bytes == 0 {
+        if node.bytes == 0 {
             Self.debugLog("Zero-sized or inaccessible: \(child.path)")
         }
-
-        let usage: FolderUsage?
-        if sizeResult.bytes > 0 {
-            usage = FolderUsage(
-                url: child,
-                bytes: sizeResult.bytes,
-                isDirectory: values.isDirectory == true
-            )
-        } else {
-            usage = nil
-        }
         return TopLevelScanResult(
-            usage: usage,
-            inaccessiblePathCount: sizeResult.inaccessiblePathCount
+            name: name,
+            node: node,
+            bytes: node.bytes,
+            inaccessiblePathCount: node.inaccessiblePathCount
         )
     }
 
@@ -851,62 +873,33 @@ actor DiskScanner {
         return (used, total, volURL, isVolumeRoot)
     }
 
-    private struct FolderSizeResult: Sendable {
-        let bytes: Int64
-        let inaccessiblePathCount: Int
-    }
-
-    nonisolated private static func folderSize(
-        at url: URL,
-        rootVolumeUUID: String?,
-        scanRoot: URL,
-        fileManager: FileManager,
-        resourceKeys: Set<URLResourceKey>
-    ) -> FolderSizeResult {
-        guard let values = try? url.resourceValues(forKeys: resourceKeys) else {
-            Self.debugLog("Could not read resource values for \(url.path)")
-            return FolderSizeResult(bytes: 0, inaccessiblePathCount: 1)
-        }
-        if values.isSymbolicLink == true { return FolderSizeResult(bytes: 0, inaccessiblePathCount: 0) }
-        if values.isDirectory == true, values.isReadable == false {
-            Self.debugLog("Could not read directory \(url.path)")
-            return FolderSizeResult(bytes: 0, inaccessiblePathCount: 1)
-        }
-        if values.isRegularFile == true {
-            return FolderSizeResult(
-                bytes: Int64(values.totalFileAllocatedSize ?? values.fileAllocatedSize ?? 0),
-                inaccessiblePathCount: 0
-            )
-        }
-        guard values.isDirectory == true else {
-            return FolderSizeResult(bytes: 0, inaccessiblePathCount: 0)
-        }
-
-        return Self.scanDirectory(
-            at: url,
-            rootVolumeUUID: rootVolumeUUID,
-            scanRoot: scanRoot,
-            fileManager: fileManager,
-            resourceKeys: resourceKeys
-        )
-    }
-
     nonisolated private static func scanDirectory(
         at url: URL,
         rootVolumeUUID: String?,
         scanRoot: URL,
         fileManager: FileManager,
         resourceKeys: Set<URLResourceKey>
-    ) -> FolderSizeResult {
-        var size: Int64 = 0
-        var inaccessiblePathCount = 0
+    ) -> DirectoryNode {
+        let directory = DirectoryNode()
         guard let enumerator = fileManager.enumerator(
             at: url,
             includingPropertiesForKeys: Array(resourceKeys),
             options: []
         ) else {
             Self.debugLog("Could not enumerate \(url.path)")
-            return FolderSizeResult(bytes: 0, inaccessiblePathCount: 1)
+            directory.inaccessiblePathCount = 1
+            return directory
+        }
+
+        // The directories from `url` down to the parent of the current item.
+        // Each one's totals are added to its parent once it has been walked.
+        var stack = [directory]
+        func close(downTo depth: Int) {
+            while stack.count > depth {
+                let finished = stack.removeLast()
+                stack[stack.count - 1].bytes += finished.bytes
+                stack[stack.count - 1].inaccessiblePathCount += finished.inaccessiblePathCount
+            }
         }
 
         for case let fileURL as URL in enumerator {
@@ -916,13 +909,15 @@ actor DiskScanner {
                     stopScanning = true
                     return
                 }
+                close(downTo: max(enumerator.level, 1))
+                let parent = stack[stack.count - 1]
                 if Self.isNestedDataVolumeAlias(fileURL, scanRoot: scanRoot) {
                     enumerator.skipDescendants()
                     return
                 }
                 guard let v = try? fileURL.resourceValues(forKeys: resourceKeys) else {
                     Self.debugLog("Resource value failure for \(fileURL.path)")
-                    inaccessiblePathCount += 1
+                    parent.inaccessiblePathCount += 1
                     return
                 }
                 if v.isSymbolicLink == true {
@@ -933,7 +928,10 @@ actor DiskScanner {
                 }
                 if v.isDirectory == true, v.isReadable == false {
                     Self.debugLog("Could not read directory \(fileURL.path)")
-                    inaccessiblePathCount += 1
+                    let unreadable = DirectoryNode()
+                    unreadable.inaccessiblePathCount = 1
+                    parent.children[fileURL.lastPathComponent] = unreadable
+                    parent.inaccessiblePathCount += 1
                     enumerator.skipDescendants()
                     return
                 }
@@ -942,27 +940,33 @@ actor DiskScanner {
                     return
                 }
                 if v.isDirectory == true, v.isHidden == true, !fileURL.lastPathComponent.hasPrefix(".") {
-                    let hiddenResult = Self.scanDirectory(
+                    let hidden = Self.scanDirectory(
                         at: fileURL,
                         rootVolumeUUID: rootVolumeUUID,
                         scanRoot: scanRoot,
                         fileManager: fileManager,
                         resourceKeys: resourceKeys
                     )
-                    size += hiddenResult.bytes
-                    inaccessiblePathCount += hiddenResult.inaccessiblePathCount
+                    parent.children[fileURL.lastPathComponent] = hidden
+                    parent.bytes += hidden.bytes
+                    parent.inaccessiblePathCount += hidden.inaccessiblePathCount
                     enumerator.skipDescendants()
                     return
                 }
-                if v.isRegularFile == true {
-                    size += Int64(v.totalFileAllocatedSize ?? v.fileAllocatedSize ?? 0)
+                if v.isDirectory == true {
+                    let child = DirectoryNode()
+                    parent.children[fileURL.lastPathComponent] = child
+                    stack.append(child)
+                } else if v.isRegularFile == true {
+                    parent.bytes += Int64(v.totalFileAllocatedSize ?? v.fileAllocatedSize ?? 0)
                 }
             }
             if stopScanning {
-                return FolderSizeResult(bytes: size, inaccessiblePathCount: inaccessiblePathCount)
+                break
             }
         }
-        return FolderSizeResult(bytes: size, inaccessiblePathCount: inaccessiblePathCount)
+        close(downTo: 1)
+        return directory
     }
 
     nonisolated private static func isSyntheticRootEntry(_ url: URL, root: URL) -> Bool {
