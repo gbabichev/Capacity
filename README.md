@@ -23,7 +23,13 @@
 - Drill into folders by clicking rows; “Back” to return.
 - Native navigation bar shows the current path and opens the current folder in Finder.
 - Scan once, then browse: subfolders and Back use the earlier results instead of rescanning.
+- Largest Files view lists the biggest files anywhere under the current folder.
+- Shows progress while scanning.
+- Hard links and unmodified APFS clones are counted once in folder totals.
+- Warns before deleting folders that macOS or apps depend on.
+- Right-click an item to show it in Finder, copy its path, move it to the Trash, or delete it.
 - Notices when files change after a scan and offers to rescan (⌘R).
+- Shows when each file or folder was last modified; for folders, the latest change to anything inside.
 - Shows per-item totals plus overall disk used/total with unaccounted system/snapshot space.
 - Hidden folders/packages included (e.g., Photos Library).
 

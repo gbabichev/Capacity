@@ -7,6 +7,8 @@ struct FolderUsage: Identifiable, Sendable {
     let url: URL
     let bytes: Int64
     let isDirectory: Bool
+    /// For folders, the latest change to anything inside.
+    let modified: Date?
 }
 
 private struct ScanVolume: Identifiable {
@@ -22,6 +24,8 @@ private struct TopLevelScanResult: Sendable {
     let node: DirectoryNode?
     let bytes: Int64
     let inaccessiblePathCount: Int
+    var modified: Date?
+    var largeFile: LargeFile?
 }
 
 private actor ScanWorkQueue {
@@ -54,6 +58,16 @@ final class DiskUsageViewModel: ObservableObject {
     @Published var selectionTotalBytes: Int64 = 0
     /// True when the displayed folder has changed on disk since it was scanned.
     @Published var hasChanges = false
+    @Published var isDeleting = false
+    @Published var deletionError: String?
+    @Published var progress = ScanProgress()
+    /// Estimated share of a whole-disk scan that is done. Nil for folders, whose size isn't known in advance.
+    @Published var progressFraction: Double?
+    /// Nil while loading.
+    @Published var largestFiles: [FolderUsage]?
+    @Published var showsLargestFiles = false {
+        didSet { loadLargestFiles() }
+    }
 
     private var scanTask: Task<Void, Never>?
     private var scanDisplayTask: Task<Void, Never>?
@@ -91,6 +105,7 @@ final class DiskUsageViewModel: ObservableObject {
         canGoBack = !history.isEmpty
         isScanning = false
         hasChanges = false
+        largestFiles = nil
 
         scanTask = Task {
             if !forceRefresh, let report = await index.report(for: root) {
@@ -120,7 +135,21 @@ final class DiskUsageViewModel: ObservableObject {
             let key = ScanIndex.key(for: root.path)
             watch(key)
             let changeMarker = await index.changeMarker()
-            let node = await scanner.computeUsage(at: root)
+            let context = ScanContext()
+            let expected = await scanner.volumeUsage(for: root)
+            let progressTask = Task {
+                while !Task.isCancelled, scanGeneration == generation {
+                    progress = context.progress
+                    if let expected, expected.isVolumeRoot, expected.used > 0 {
+                        progressFraction = min(Double(progress.bytes) / Double(expected.used), 0.99)
+                    }
+                    try? await Task.sleep(for: .milliseconds(200))
+                }
+            }
+            progress = ScanProgress()
+            progressFraction = nil
+            let node = await scanner.computeUsage(at: root, context: context)
+            progressTask.cancel()
             guard !Task.isCancelled else { return }
             await index.store(node, for: key, changeMarker: changeMarker)
             let report = await index.report(for: root) ?? FolderReport(
@@ -165,6 +194,49 @@ final class DiskUsageViewModel: ObservableObject {
         hasChanges = true
     }
 
+    /// Moves an item to the Trash, or removes it for good if `permanently` is set.
+    func delete(_ usage: FolderUsage, permanently: Bool) {
+        guard !isScanning, !isDeleting else { return }
+        let url = usage.url
+        let name = url.lastPathComponent
+        isDeleting = true
+        statusText = permanently ? "Deleting \(name)..." : "Moving \(name) to the Trash..."
+
+        Task {
+            do {
+                let destination = try await Task.detached(priority: .userInitiated) { () throws -> URL? in
+                    if permanently {
+                        try FileManager.default.removeItem(at: url)
+                        return nil
+                    }
+                    var trashed: NSURL?
+                    try unsafe FileManager.default.trashItem(at: url, resultingItemURL: &trashed)
+                    return trashed as URL?
+                }.value
+                await index.remove(url, bytes: usage.bytes, movedTo: destination)
+                largestFiles?.removeAll { $0.url.path == url.path || $0.url.path.hasPrefix(url.path + "/") }
+                await reloadAfterDeletion(
+                    status: permanently ? "Deleted \(name)." : "Moved \(name) to the Trash."
+                )
+            } catch {
+                // A failed delete can still have removed part of a folder.
+                await index.markChanged([url.path, url.deletingLastPathComponent().path])
+                await reloadAfterDeletion(status: "Could not delete \(name).")
+                deletionError = error.localizedDescription
+            }
+            isDeleting = false
+        }
+    }
+
+    private func reloadAfterDeletion(status: String) async {
+        guard !isScanning, let root = scannedRoot, let report = await index.report(for: root) else { return }
+        let volumeInfo = await scanner.volumeUsage(for: root)
+        let changed = await index.hasChanges(under: root)
+        guard !isScanning, scannedRoot == root else { return }
+        apply(report, volumeInfo: volumeInfo, status: status)
+        hasChanges = changed
+    }
+
     func cancelScan() {
         guard isScanning else { return }
         scanGeneration += 1
@@ -190,6 +262,7 @@ final class DiskUsageViewModel: ObservableObject {
         isVolumeRoot = false
         inaccessiblePathCount = 0
         selectionTotalBytes = 0
+        largestFiles = nil
     }
 
     private func apply(
@@ -207,6 +280,30 @@ final class DiskUsageViewModel: ObservableObject {
         isScanning = false
         statusText = status
         canGoBack = !history.isEmpty
+        loadLargestFiles()
+    }
+
+    private func loadLargestFiles() {
+        guard showsLargestFiles, !isScanning, let root = scannedRoot else { return }
+        Task {
+            let files = await index.largestFiles(under: root)
+            guard scannedRoot == root, !isScanning else { return }
+            largestFiles = files ?? []
+        }
+    }
+}
+
+private struct PendingDeletion {
+    let usage: FolderUsage
+    let permanently: Bool
+    let warning: String?
+    let reclaimableBytes: Int64?
+
+    init(usage: FolderUsage, permanently: Bool) {
+        self.usage = usage
+        self.permanently = permanently
+        warning = DeletionSafety.warning(for: usage.url)
+        reclaimableBytes = DeletionSafety.reclaimableBytes(for: usage.url)
     }
 }
 
@@ -216,14 +313,16 @@ struct ContentView: View {
     @State private var showUnaccountedHelp = false
     @State private var copyToastMessage: String?
     @State private var copyToastToken = UUID()
+    @State private var pendingDeletion: PendingDeletion?
 
     var body: some View {
         NavigationStack {
-            VStack(alignment: .leading, spacing: 16) {
+            // Nothing sits above the list, so it can scroll under the toolbar.
+            VStack(alignment: .leading, spacing: 8) {
                 list
                 totals
+                    .padding([.horizontal, .bottom], 16)
             }
-            .padding(16)
             .frame(minWidth: 700, minHeight: 520)
             .safeAreaInset(edge: .bottom, spacing: 0) {
                 statusBar
@@ -254,6 +353,32 @@ struct ContentView: View {
                 UnaccountedHelpView()
                     .frame(width: 420)
             }
+            .alert(
+                pendingDeletion.map { deletionTitle($0) } ?? "",
+                isPresented: Binding(
+                    get: { pendingDeletion != nil },
+                    set: { if !$0 { pendingDeletion = nil } }
+                ),
+                presenting: pendingDeletion
+            ) { deletion in
+                Button(deletionButtonTitle(deletion), role: .destructive) {
+                    viewModel.delete(deletion.usage, permanently: deletion.permanently)
+                }
+                Button("Cancel", role: .cancel) {}
+            } message: { deletion in
+                Text(deletionMessage(deletion))
+            }
+            .alert(
+                "Couldn't delete",
+                isPresented: Binding(
+                    get: { viewModel.deletionError != nil },
+                    set: { if !$0 { viewModel.deletionError = nil } }
+                )
+            ) {
+                Button("OK", role: .cancel) {}
+            } message: {
+                Text(viewModel.deletionError ?? "")
+            }
             .navigationTitle(currentNavigationTitle)
             .navigationSubtitle(currentNavigationSubtitle)
             .toolbar {
@@ -265,6 +390,16 @@ struct ContentView: View {
                     }
                     .help("Back")
                     .disabled(viewModel.canGoBack == false)
+                }
+
+                ToolbarItem(placement: .principal) {
+                    Picker("View", selection: $viewModel.showsLargestFiles) {
+                        Text("Folders").tag(false)
+                        Text("Largest Files").tag(true)
+                    }
+                    .pickerStyle(.segmented)
+                    .help("Show folder sizes or the largest files")
+                    .disabled(viewModel.scannedRoot == nil)
                 }
 
                 ToolbarItem(placement: .primaryAction) {
@@ -354,6 +489,33 @@ struct ContentView: View {
         .animation(.easeInOut(duration: 0.2), value: copyToastMessage != nil)
     }
 
+    private func deletionButtonTitle(_ deletion: PendingDeletion) -> String {
+        let title = deletion.permanently ? "Delete" : "Move to Trash"
+        return deletion.warning == nil ? title : title + " Anyway"
+    }
+
+    private func deletionMessage(_ deletion: PendingDeletion) -> String {
+        var paragraphs: [String] = []
+        if let warning = deletion.warning {
+            paragraphs.append("⚠️ " + warning)
+        }
+        paragraphs.append("\(deletion.usage.url.path)\n\(bytesString(deletion.usage.bytes))")
+        if let reclaimable = deletion.reclaimableBytes {
+            paragraphs.append("This file shares storage with other copies, so deleting it frees only about \(bytesString(reclaimable)).")
+        }
+        paragraphs.append(deletion.permanently
+            ? "This can't be undone."
+            : "Disk space isn't freed until you empty the Trash.")
+        return paragraphs.joined(separator: "\n\n")
+    }
+
+    private func deletionTitle(_ deletion: PendingDeletion) -> String {
+        let name = deletion.usage.url.lastPathComponent
+        return deletion.permanently
+            ? "Permanently delete “\(name)”?"
+            : "Move “\(name)” to the Trash?"
+    }
+
     private var currentNavigationTitle: String {
         guard let root = viewModel.scannedRoot else {
             return "Capacity"
@@ -403,14 +565,15 @@ struct ContentView: View {
 
     private var statusBar: some View {
         HStack(spacing: 8) {
-            if viewModel.isScanning {
+            if viewModel.isScanning || viewModel.isDeleting {
                 ProgressView()
                     .controlSize(.small)
             }
 
-            Text(viewModel.statusText)
+            Text(viewModel.isScanning && viewModel.progress.itemCount > 0 ? progressText : viewModel.statusText)
+                .monospacedDigit()
                 .lineLimit(1)
-                .truncationMode(.tail)
+                .truncationMode(.middle)
 
             Spacer()
 
@@ -434,18 +597,43 @@ struct ContentView: View {
         }
     }
 
+    private var progressText: String {
+        let progress = viewModel.progress
+        return "Scanned \(progress.itemCount.formatted()) items, \(bytesString(progress.bytes)) · \(progress.currentPath)"
+    }
+
+    private var displayedItems: [FolderUsage] {
+        viewModel.showsLargestFiles ? viewModel.largestFiles ?? [] : viewModel.folderUsage
+    }
+
     private var list: some View {
         Group {
-            if viewModel.folderUsage.isEmpty {
+            if displayedItems.isEmpty {
                 RoundedRectangle(cornerRadius: 12)
                     .stroke(style: .init(lineWidth: 1, dash: [6, 8]))
                     .overlay(
                         VStack(spacing: 8) {
                             if viewModel.isScanning {
-                                ProgressView()
-                                Text("Scanning folders…")
-                                    .font(.subheadline)
-                                    .foregroundColor(.secondary)
+                                if let fraction = viewModel.progressFraction {
+                                    ProgressView(value: fraction)
+                                        .frame(width: 280)
+                                    Text("Scanning, about \(Int(fraction * 100))% done")
+                                        .font(.subheadline)
+                                        .foregroundColor(.secondary)
+                                } else {
+                                    ProgressView()
+                                    Text("Scanning folders…")
+                                        .font(.subheadline)
+                                        .foregroundColor(.secondary)
+                                }
+                            } else if viewModel.showsLargestFiles, viewModel.scannedRoot != nil {
+                                if viewModel.largestFiles == nil {
+                                    ProgressView()
+                                } else {
+                                    Text("No files over \(bytesString(LargeFile.minimumBytes)) here.")
+                                        .font(.subheadline)
+                                        .foregroundColor(.secondary)
+                                }
                             } else {
                                 VStack(spacing: 6) {
                                     Image(systemName: "hand.wave")
@@ -459,22 +647,37 @@ struct ContentView: View {
                         }
                     )
                     .frame(maxWidth: .infinity, minHeight: 260)
+                    .padding([.horizontal, .top], 16)
             } else {
                 List {
-                    ForEach(Array(viewModel.folderUsage.enumerated()), id: \.element.id) { index, usage in
+                    ForEach(Array(displayedItems.enumerated()), id: \.element.id) { index, usage in
                         HStack {
                             VStack(alignment: .leading, spacing: 4) {
                                 Text(usage.url.lastPathComponent.isEmpty ? usage.url.path : usage.url.lastPathComponent)
                                     .font(.headline)
-                                Text(usage.url.path)
+                                Text(viewModel.showsLargestFiles
+                                    ? usage.url.deletingLastPathComponent().path
+                                    : usage.url.path)
                                     .font(.caption)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
                                     .foregroundColor(.secondary)
                             }
                             Spacer()
+                            if let modified = usage.modified {
+                                Text(modified.formatted(date: .abbreviated, time: .shortened))
+                                    .font(.caption.monospacedDigit())
+                                    .foregroundColor(.secondary)
+                                    .lineLimit(1)
+                                    .fixedSize()
+                                    .help(usage.isDirectory
+                                        ? "Latest change to anything inside"
+                                        : "Last modified")
+                            }
                             Text(bytesString(usage.bytes))
                                 .font(.headline.monospacedDigit())
                                 .frame(minWidth: 110, alignment: .trailing)
-                            if usage.isDirectory {
+                            if usage.isDirectory || viewModel.showsLargestFiles {
                                 Image(systemName: "chevron.right")
                                     .foregroundColor(.secondary)
                             } else {
@@ -488,8 +691,15 @@ struct ContentView: View {
                             index.isMultiple(of: 2) ? Color.clear : Color.primary.opacity(0.035)
                         )
                         .onTapGesture {
-                            guard !viewModel.isScanning, usage.isDirectory else { return }
-                            viewModel.scan(root: usage.url, appendHistory: true)
+                            guard !viewModel.isScanning else { return }
+                            if viewModel.showsLargestFiles {
+                                showContainingFolder(of: usage)
+                            } else if usage.isDirectory {
+                                viewModel.scan(root: usage.url, appendHistory: true)
+                            }
+                        }
+                        .contextMenu {
+                            rowMenu(for: usage)
                         }
                     }
                 }
@@ -497,6 +707,50 @@ struct ContentView: View {
             }
         }
     }
+    @ViewBuilder
+    private func rowMenu(for usage: FolderUsage) -> some View {
+        Button {
+            NSWorkspace.shared.activateFileViewerSelecting([usage.url])
+        } label: {
+            Label("Show in Finder", systemImage: "folder")
+        }
+        Button {
+            copyPath(of: usage.url)
+        } label: {
+            Label("Copy Path", systemImage: "doc.on.doc")
+        }
+
+        if viewModel.showsLargestFiles {
+            Button {
+                showContainingFolder(of: usage)
+            } label: {
+                Label("Show Containing Folder", systemImage: "arrow.turn.down.right")
+            }
+            .disabled(viewModel.isScanning)
+        }
+
+        Divider()
+
+        Group {
+            Button {
+                pendingDeletion = PendingDeletion(usage: usage, permanently: false)
+            } label: {
+                Label("Move to Trash…", systemImage: "trash")
+            }
+            Button(role: .destructive) {
+                pendingDeletion = PendingDeletion(usage: usage, permanently: true)
+            } label: {
+                Label("Delete Immediately…", systemImage: "trash.slash")
+            }
+        }
+        .disabled(viewModel.isScanning || viewModel.isDeleting)
+    }
+
+    private func showContainingFolder(of usage: FolderUsage) {
+        viewModel.showsLargestFiles = false
+        viewModel.scan(root: usage.url.deletingLastPathComponent(), appendHistory: true)
+    }
+
     private func pickFolder() {
         let panel = NSOpenPanel()
         panel.canChooseDirectories = true
@@ -518,9 +772,12 @@ struct ContentView: View {
 
     private func copyCurrentFolderPath() {
         guard let root = viewModel.scannedRoot else { return }
+        copyPath(of: root)
+    }
 
+    private func copyPath(of url: URL) {
         NSPasteboard.general.clearContents()
-        let didCopy = NSPasteboard.general.setString(root.path, forType: .string)
+        let didCopy = NSPasteboard.general.setString(url.path, forType: .string)
         showCopyToast(didCopy ? "Path copied to clipboard" : "Unable to copy path")
     }
 
@@ -740,10 +997,15 @@ actor DiskScanner {
         .totalFileAllocatedSizeKey,
         .isReadableKey,
         .isHiddenKey,
-        .volumeUUIDStringKey
+        .contentModificationDateKey,
+        .volumeUUIDStringKey,
+        .linkCountKey,
+        .fileIdentifierKey,
+        .mayShareFileContentKey,
+        .fileContentIdentifierKey
     ]
 
-    func computeUsage(at root: URL) async -> DirectoryNode {
+    func computeUsage(at root: URL, context: ScanContext = ScanContext()) async -> DirectoryNode {
         let fm = FileManager.default
         let rootNode = DirectoryNode()
         let rootVolumeUUID = try? root.resourceValues(forKeys: [.volumeUUIDStringKey]).volumeUUIDString
@@ -774,7 +1036,8 @@ actor DiskScanner {
                                 root: root,
                                 rootVolumeUUID: rootVolumeUUID,
                                 fileManager: fileManager,
-                                resourceKeys: resourceKeys
+                                resourceKeys: resourceKeys,
+                                context: context
                             )
                         }) {
                             results.append(result)
@@ -793,10 +1056,17 @@ actor DiskScanner {
         }
 
         for result in workerResults {
+            rootNode.newest = max(
+                rootNode.newest,
+                result.node?.newest ?? result.modified ?? .distantPast
+            )
             rootNode.bytes += result.bytes
             rootNode.inaccessiblePathCount += result.inaccessiblePathCount
             if let node = result.node {
                 rootNode.children[result.name] = node
+            }
+            if let file = result.largeFile {
+                rootNode.largeFiles.append(file)
             }
         }
         return rootNode
@@ -807,7 +1077,8 @@ actor DiskScanner {
         root: URL,
         rootVolumeUUID: String?,
         fileManager: FileManager,
-        resourceKeys: Set<URLResourceKey>
+        resourceKeys: Set<URLResourceKey>,
+        context: ScanContext
     ) -> TopLevelScanResult? {
         if Self.isSyntheticRootEntry(child, root: root) {
             Self.debugLog("Skipping synthetic root entry: \(child.path)")
@@ -826,11 +1097,16 @@ actor DiskScanner {
             return nil
         }
         if values.isRegularFile == true {
+            let allocated = Int64(values.totalFileAllocatedSize ?? values.fileAllocatedSize ?? 0)
+            let counted = context.countedBytes(allocated, values: values)
+            context.report(itemCount: 1, bytes: counted, currentPath: root.path)
             return TopLevelScanResult(
                 name: name,
                 node: nil,
-                bytes: Int64(values.totalFileAllocatedSize ?? values.fileAllocatedSize ?? 0),
-                inaccessiblePathCount: 0
+                bytes: counted,
+                inaccessiblePathCount: 0,
+                modified: values.contentModificationDate,
+                largeFile: allocated >= LargeFile.minimumBytes ? LargeFile(name: name, bytes: allocated) : nil
             )
         }
         guard values.isDirectory == true else { return nil }
@@ -844,7 +1120,8 @@ actor DiskScanner {
             rootVolumeUUID: rootVolumeUUID,
             scanRoot: root,
             fileManager: fileManager,
-            resourceKeys: resourceKeys
+            resourceKeys: resourceKeys,
+            context: context
         )
         if node.bytes == 0 {
             Self.debugLog("Zero-sized or inaccessible: \(child.path)")
@@ -878,9 +1155,12 @@ actor DiskScanner {
         rootVolumeUUID: String?,
         scanRoot: URL,
         fileManager: FileManager,
-        resourceKeys: Set<URLResourceKey>
+        resourceKeys: Set<URLResourceKey>,
+        context: ScanContext
     ) -> DirectoryNode {
         let directory = DirectoryNode()
+        let ownDate = try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
+        directory.newest = ownDate ?? .distantPast
         guard let enumerator = fileManager.enumerator(
             at: url,
             includingPropertiesForKeys: Array(resourceKeys),
@@ -897,12 +1177,27 @@ actor DiskScanner {
         func close(downTo depth: Int) {
             while stack.count > depth {
                 let finished = stack.removeLast()
+                stack[stack.count - 1].newest = max(stack[stack.count - 1].newest, finished.newest)
                 stack[stack.count - 1].bytes += finished.bytes
                 stack[stack.count - 1].inaccessiblePathCount += finished.inaccessiblePathCount
             }
         }
 
+        // Progress is sent in batches to keep the workers out of each other's way.
+        var itemCount = 0
+        var countedBytes: Int64 = 0
+
         for case let fileURL as URL in enumerator {
+            itemCount += 1
+            if itemCount == 512 {
+                context.report(
+                    itemCount: itemCount,
+                    bytes: countedBytes,
+                    currentPath: fileURL.deletingLastPathComponent().path
+                )
+                itemCount = 0
+                countedBytes = 0
+            }
             var stopScanning = false
             autoreleasepool {
                 if Task.isCancelled {
@@ -945,9 +1240,11 @@ actor DiskScanner {
                         rootVolumeUUID: rootVolumeUUID,
                         scanRoot: scanRoot,
                         fileManager: fileManager,
-                        resourceKeys: resourceKeys
+                        resourceKeys: resourceKeys,
+                        context: context
                     )
                     parent.children[fileURL.lastPathComponent] = hidden
+                    parent.newest = max(parent.newest, hidden.newest)
                     parent.bytes += hidden.bytes
                     parent.inaccessiblePathCount += hidden.inaccessiblePathCount
                     enumerator.skipDescendants()
@@ -955,10 +1252,18 @@ actor DiskScanner {
                 }
                 if v.isDirectory == true {
                     let child = DirectoryNode()
+                    child.newest = v.contentModificationDate ?? .distantPast
                     parent.children[fileURL.lastPathComponent] = child
                     stack.append(child)
                 } else if v.isRegularFile == true {
-                    parent.bytes += Int64(v.totalFileAllocatedSize ?? v.fileAllocatedSize ?? 0)
+                    parent.newest = max(parent.newest, v.contentModificationDate ?? .distantPast)
+                    let allocated = Int64(v.totalFileAllocatedSize ?? v.fileAllocatedSize ?? 0)
+                    let counted = context.countedBytes(allocated, values: v)
+                    parent.bytes += counted
+                    countedBytes += counted
+                    if allocated >= LargeFile.minimumBytes {
+                        parent.largeFiles.append(LargeFile(name: fileURL.lastPathComponent, bytes: allocated))
+                    }
                 }
             }
             if stopScanning {
@@ -966,6 +1271,7 @@ actor DiskScanner {
             }
         }
         close(downTo: 1)
+        context.report(itemCount: itemCount, bytes: countedBytes, currentPath: url.path)
         return directory
     }
 

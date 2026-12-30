@@ -38,7 +38,8 @@ import Foundation
             [path] as CFArray,
             FSEventStreamEventId(kFSEventStreamEventIdSinceNow),
             1.0,
-            FSEventStreamCreateFlags(kFSEventStreamCreateFlagUseCFTypes)
+            // The app's own deletions are already reflected in the results.
+            FSEventStreamCreateFlags(kFSEventStreamCreateFlagUseCFTypes | kFSEventStreamCreateFlagIgnoreSelf)
         ) else { return }
 
         unsafe FSEventStreamSetDispatchQueue(stream, DispatchQueue.global(qos: .utility))

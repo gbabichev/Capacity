@@ -4,11 +4,23 @@ import Foundation
 ///
 /// Only directories are kept. Files are re-read when a folder is displayed,
 /// which keeps the memory cost of a whole-disk scan manageable.
+nonisolated struct LargeFile: Sendable {
+    /// Files smaller than this aren't remembered for the largest files list.
+    static let minimumBytes: Int64 = 1_000_000
+
+    let name: String
+    let bytes: Int64
+}
+
 nonisolated final class DirectoryNode: @unchecked Sendable {
     var children: [String: DirectoryNode] = [:]
     var bytes: Int64 = 0
     var inaccessiblePathCount = 0
     var scannedAt = Date()
+    /// Large files directly inside this directory.
+    var largeFiles: [LargeFile] = []
+    /// The latest modification date of this directory or anything inside it.
+    var newest = Date.distantPast
 }
 
 nonisolated struct FolderReport: Sendable {
@@ -86,6 +98,7 @@ actor ScanIndex {
 
             ancestors[ancestors.count - 1].children[name] = node
             for ancestor in ancestors {
+                ancestor.newest = max(ancestor.newest, node.newest)
                 ancestor.bytes += node.bytes - old.bytes
                 ancestor.inaccessiblePathCount += node.inaccessiblePathCount - old.inaccessiblePathCount
             }
@@ -93,6 +106,59 @@ actor ScanIndex {
         }
 
         trees[key] = node
+    }
+
+    /// Updates the remembered sizes after the app deletes an item, or moves it
+    /// to `destination` (the Trash), so no rescan is needed.
+    func remove(_ url: URL, bytes: Int64, movedTo destination: URL?) {
+        let key = Self.key(for: url.path)
+        let moved = node(at: key)
+        let movedBytes = moved?.bytes ?? bytes
+        let inaccessible = moved?.inaccessiblePathCount ?? 0
+
+        for (treeKey, tree) in trees {
+            if Self.contains(key, treeKey) {
+                trees.removeValue(forKey: treeKey)
+            } else if Self.contains(treeKey, key) {
+                adjust(tree, treeKey: treeKey, item: key, to: nil, bytes: -movedBytes, inaccessible: -inaccessible)
+            }
+        }
+
+        guard let destination else { return }
+        let destinationKey = Self.key(for: destination.path)
+        for (treeKey, tree) in trees where treeKey != destinationKey && Self.contains(treeKey, destinationKey) {
+            adjust(tree, treeKey: treeKey, item: destinationKey, to: moved, bytes: movedBytes, inaccessible: inaccessible)
+        }
+    }
+
+    /// Replaces the entry for `item` and applies the size difference to every
+    /// folder above it. Does nothing if the tree doesn't reach its parent.
+    private func adjust(
+        _ tree: DirectoryNode,
+        treeKey: String,
+        item: String,
+        to node: DirectoryNode?,
+        bytes: Int64,
+        inaccessible: Int
+    ) {
+        let components = Self.components(of: item, below: treeKey)
+        guard let name = components.last else { return }
+        var ancestors = [tree]
+        for component in components.dropLast() {
+            guard let next = ancestors[ancestors.count - 1].children[component] else { return }
+            ancestors.append(next)
+        }
+        let parent = ancestors[ancestors.count - 1]
+        parent.children[name] = node
+        parent.largeFiles.removeAll { $0.name == name }
+        if node == nil, bytes >= LargeFile.minimumBytes {
+            parent.largeFiles.append(LargeFile(name: name, bytes: bytes))
+        }
+        for ancestor in ancestors {
+            ancestor.newest = max(ancestor.newest, node?.newest ?? .distantPast)
+            ancestor.bytes += bytes
+            ancestor.inaccessiblePathCount += inaccessible
+        }
     }
 
     /// Returns nil if the folder has not been scanned or can no longer be listed.
@@ -105,7 +171,8 @@ actor ScanIndex {
             .isDirectoryKey,
             .isSymbolicLinkKey,
             .fileAllocatedSizeKey,
-            .totalFileAllocatedSizeKey
+            .totalFileAllocatedSizeKey,
+            .contentModificationDateKey
         ]
 
         return autoreleasepool { () -> FolderReport? in
@@ -133,7 +200,16 @@ actor ScanIndex {
                 }
 
                 if bytes > 0 {
-                    usages.append(FolderUsage(url: child, bytes: bytes, isDirectory: isDirectory))
+                    var modified = values.contentModificationDate
+                    if isDirectory, let newest = node.children[child.lastPathComponent]?.newest {
+                        modified = max(newest, modified ?? .distantPast)
+                    }
+                    usages.append(FolderUsage(
+                        url: child,
+                        bytes: bytes,
+                        isDirectory: isDirectory,
+                        modified: modified
+                    ))
                 }
             }
 
@@ -143,6 +219,51 @@ actor ScanIndex {
                 scannedAt: node.scannedAt
             )
         }
+    }
+
+    /// The largest files anywhere below a scanned folder. Nil if not scanned.
+    func largestFiles(under url: URL, limit: Int = 200) -> [FolderUsage]? {
+        guard let root = node(at: Self.key(for: url.path)) else { return nil }
+
+        var found: [(path: String, bytes: Int64)] = []
+        var folders: [String] = []
+        func collect(_ node: DirectoryNode) {
+            if !node.largeFiles.isEmpty {
+                let prefix = folders.map { $0 + "/" }.joined()
+                for file in node.largeFiles {
+                    found.append((prefix + file.name, file.bytes))
+                }
+            }
+            for (name, child) in node.children {
+                folders.append(name)
+                collect(child)
+                folders.removeLast()
+            }
+        }
+        collect(root)
+        found.sort { $0.bytes > $1.bytes }
+
+        // Check against the disk, so deleted files are left out.
+        let resourceKeys: Set<URLResourceKey> = [
+            .isRegularFileKey, .totalFileAllocatedSizeKey, .contentModificationDateKey
+        ]
+        var files: [FolderUsage] = []
+        for candidate in found where files.count < limit {
+            autoreleasepool {
+                let fileURL = url.appendingPathComponent(candidate.path, isDirectory: false)
+                guard
+                    let values = try? fileURL.resourceValues(forKeys: resourceKeys),
+                    values.isRegularFile == true
+                else { return }
+                files.append(FolderUsage(
+                    url: fileURL,
+                    bytes: Int64(values.totalFileAllocatedSize ?? 0),
+                    isDirectory: false,
+                    modified: values.contentModificationDate
+                ))
+            }
+        }
+        return files.sorted { $0.bytes > $1.bytes }
     }
 
     func hasChanges(under url: URL) -> Bool {
