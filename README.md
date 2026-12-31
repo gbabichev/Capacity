@@ -70,6 +70,16 @@ git clone https://github.com/gbabichev/Capacity.git
 
 ## 📝 Changelog
 
+### 1.2.0
+- Delete files and folders right from the app, with a warning for important ones.
+- Added a Largest Files view to quickly find what's taking up space.
+- Added sorting, search, multi-select, previews, and drag and drop.
+- Added dates, so you can see when things were last changed.
+- Better scan progress, and browsing back and forth no longer rescans.
+- More accurate sizes, with a clearer look at space that isn't listed.
+- Helps you turn on Full Disk Access so nothing gets missed.
+- Cleaner toolbar and a smaller disk usage bar.
+
 ### 1.1.0
 - Improved UI. Easier to use.
 - Improved disk space reporting.
